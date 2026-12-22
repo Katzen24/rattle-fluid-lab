@@ -1,0 +1,26 @@
+services:
+  app:
+    build: .
+    platform: linux/amd64
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      FLUIDLAB_ENGINE: /usr/local/bin/fluidlab
+      FLUIDLAB_DATABASE: /app/data/experiments.db
+    ports:
+      - "127.0.0.1:${FLUIDLAB_PORT:-8080}:8080"
+    volumes:
+      - experiments:/app/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8080/api/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+    logging:
+      options:
+        max-size: 10m
+        max-file: "3"
+
+volumes:
+  experiments:

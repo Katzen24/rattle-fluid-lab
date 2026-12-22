@@ -1,0 +1,105 @@
+pub struct Sample {
+    pub time: f64,
+    pub forces: Vec<(f64, f64)>,
+}
+
+pub struct Monitor {
+    pub samples: Vec<Sample>,
+}
+
+pub struct Rhythm {
+    pub start: usize,
+    pub end: usize,
+    pub period: f64,
+    pub regular: bool,
+}
+
+#[derive(Clone, Copy)]
+pub struct Range {
+    pub mean: f64,
+    pub low: f64,
+    pub high: f64,
+}
+
+const LONGEST: usize = 40000;
+const CYCLES: usize = 4;
+const SMALLEST_SWING: f64 = 0.001;
+
+impl Monitor {
+    pub fn new() -> Monitor {
+        Monitor { samples: Vec::new() }
+    }
+
+    pub fn push(&mut self, time: f64, forces: Vec<(f64, f64)>) {
+        if self.samples.len() >= LONGEST {
+            self.samples = self.samples.split_off(LONGEST / 2);
+        }
+        self.samples.push(Sample { time, forces });
+    }
+
+    fn lift(&self, index: usize) -> f64 {
+        self.samples[index].forces[0].1
+    }
+
+    pub fn range(&self, body: usize, lift: bool, start: usize, end: usize) -> Range {
+        let (mut sum, mut low, mut high) = (0.0, 1e300, -1e300);
+        for index in start..end {
+            let force = self.samples[index].forces[body];
+            let value: f64 = if lift { force.1 } else { force.0 };
+            sum += value;
+            low = value.min(low);
+            high = value.max(high);
+        }
+        Range { mean: sum / ((end - start).max(1) as f64), low, high }
+    }
+
+    pub fn rhythm(&self, from_time: f64) -> Option<Rhythm> {
+        let count = self.samples.len();
+        let mut start = 0;
+        while start < count && self.samples[start].time < from_time {
+            start += 1;
+        }
+        if count < start + 50 || self.samples[count - 1].forces.is_empty() {
+            return None;
+        }
+        start = start.max(count - (count - start) / 2);
+        let middle = {
+            let range = self.range(0, true, start, count);
+            0.5 * (range.low + range.high)
+        };
+        let mut rises: Vec<(usize, f64)> = Vec::new();
+        for index in start + 1..count {
+            let (before, after) = (self.lift(index - 1) - middle, self.lift(index) - middle);
+            if before < 0.0 && after >= 0.0 {
+                let part = before / (before - after);
+                let (early, late) = (self.samples[index - 1].time, self.samples[index].time);
+                rises.push((index, early + part * (late - early)));
+            }
+        }
+        if rises.len() < CYCLES + 1 {
+            return None;
+        }
+        let first = rises.len() - 1 - CYCLES;
+        let (mut shortest, mut longest): (f64, f64) = (1e300, 0.0);
+        let (mut weakest, mut strongest): (f64, f64) = (1e300, 0.0);
+        for index in first..rises.len() - 1 {
+            let period = rises[index + 1].1 - rises[index].1;
+            shortest = shortest.min(period);
+            longest = longest.max(period);
+            let range = self.range(0, true, rises[index].0, rises[index + 1].0);
+            weakest = weakest.min(range.high - range.low);
+            strongest = strongest.max(range.high - range.low);
+        }
+        let last = rises.len() - 1;
+        let swing = self.range(0, true, rises[first].0, rises[last].0);
+        if swing.high - swing.low < SMALLEST_SWING {
+            return None;
+        }
+        Some(Rhythm {
+            start: rises[first].0,
+            end: rises[last].0,
+            period: (rises[last].1 - rises[first].1) / (CYCLES as f64),
+            regular: longest < 1.01 * shortest && strongest < 1.01 * weakest,
+        })
+    }
+}

@@ -1,0 +1,303 @@
+use crate::geometry::point;
+use crate::simulation::{Fields, Simulation};
+
+pub struct Picture {
+    pub width: usize,
+    pub height: usize,
+    pub pixels: Vec<u8>,
+    pub palette: Vec<(u8, u8, u8)>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum View {
+    Speed,
+    Vorticity,
+    Pressure,
+}
+
+const SHADES: usize = 240;
+const BODY: u8 = 240;
+const RIM: u8 = 241;
+const PAPER: u8 = 242;
+const INK: u8 = 243;
+const STRIP: usize = 34;
+
+const RISING: [(f64, f64, f64); 9] = [
+    (13.0, 22.0, 48.0),
+    (22.0, 48.0, 98.0),
+    (24.0, 86.0, 140.0),
+    (25.0, 125.0, 158.0),
+    (45.0, 163.0, 157.0),
+    (104.0, 197.0, 143.0),
+    (176.0, 222.0, 130.0),
+    (238.0, 234.0, 137.0),
+    (255.0, 250.0, 214.0),
+];
+
+const SPLIT: [(f64, f64, f64); 9] = [
+    (16.0, 60.0, 120.0),
+    (38.0, 108.0, 176.0),
+    (103.0, 160.0, 208.0),
+    (180.0, 208.0, 230.0),
+    (246.0, 246.0, 244.0),
+    (246.0, 200.0, 176.0),
+    (228.0, 138.0, 108.0),
+    (192.0, 70.0, 62.0),
+    (122.0, 22.0, 40.0),
+];
+
+pub fn view(name: &str) -> Option<View> {
+    match name {
+        "speed" => Some(View::Speed),
+        "vorticity" => Some(View::Vorticity),
+        "pressure" => Some(View::Pressure),
+        _ => None,
+    }
+}
+
+fn palette(view: View) -> Vec<(u8, u8, u8)> {
+    let anchors = if view == View::Speed { &RISING } else { &SPLIT };
+    let mut colours = Vec::with_capacity(256);
+    for shade in 0..SHADES {
+        let place = (shade as f64) / ((SHADES - 1) as f64) * 8.0;
+        let index = (place as usize).min(7);
+        let part = place - (index as f64);
+        let (a, b) = (anchors[index], anchors[index + 1]);
+        colours.push((
+            (a.0 + part * (b.0 - a.0)) as u8,
+            (a.1 + part * (b.1 - a.1)) as u8,
+            (a.2 + part * (b.2 - a.2)) as u8,
+        ));
+    }
+    colours.push((58, 64, 74));
+    colours.push((18, 20, 24));
+    colours.push((255, 255, 255));
+    colours.push((30, 34, 42));
+    while colours.len() < 256 {
+        colours.push((0, 0, 0));
+    }
+    colours
+}
+
+fn values(simulation: &Simulation, fields: &Fields, view: View) -> Vec<f64> {
+    let (nx, ny) = (fields.nx, fields.ny);
+    let mut out = Vec::with_capacity(nx * ny);
+    let step = 0.5 / simulation.plan.dx;
+    for y in 0..ny {
+        for x in 0..nx {
+            let cell = y * nx + x;
+            out.push(match view {
+                View::Speed => (fields.u[cell] * fields.u[cell] + fields.v[cell] * fields.v[cell]).sqrt(),
+                View::Pressure => fields.pressure[cell],
+                View::Vorticity => {
+                    let (left, right) = (if x > 0 { cell - 1 } else { cell }, if x + 1 < nx { cell + 1 } else { cell });
+                    let (below, above) = (if y > 0 { cell - nx } else { cell }, if y + 1 < ny { cell + nx } else { cell });
+                    step * (fields.v[right] - fields.v[left] - fields.u[above] + fields.u[below])
+                }
+            });
+        }
+    }
+    out
+}
+
+fn limits(simulation: &Simulation, data: &[f64], view: View) -> (f64, f64) {
+    let speed = simulation.script.speed;
+    match view {
+        View::Speed => {
+            let mut most: f64 = 0.0;
+            for value in data.iter() {
+                most = most.max(*value);
+            }
+            (0.0, most.max(0.01 * speed))
+        }
+        View::Vorticity => {
+            let top = 4.0 * speed / simulation.plan.reference;
+            (-top, top)
+        }
+        View::Pressure => {
+            let mut sizes: Vec<f64> = Vec::new();
+            let mut index = 0;
+            while index < data.len() {
+                sizes.push(data[index].abs());
+                index += 7;
+            }
+            sizes.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let top = sizes[(sizes.len() - 1) * 995 / 1000].max(1e-12);
+            (-top, top)
+        }
+    }
+}
+
+pub fn draw(simulation: &Simulation, view: View, target: usize) -> Picture {
+    let fields = simulation.fields();
+    let data = values(simulation, &fields, view);
+    let (low, high) = limits(simulation, &data, view);
+    let (nx, ny) = (fields.nx, fields.ny);
+    let width = target.max(320);
+    let field_height = ((width * ny) as f64 / (nx as f64)).round().max(1.0) as usize;
+    let height = field_height + STRIP;
+    let mut pixels = vec![PAPER; width * height];
+    let scale = (nx as f64) / (width as f64);
+    let solid = &simulation.lattice.body_of;
+    for row in 0..field_height {
+        let y = ((field_height - 1 - row) as f64 + 0.5) * scale - 0.5;
+        let y0 = y.max(0.0).min((ny - 1) as f64) as usize;
+        let y1 = (y0 + 1).min(ny - 1);
+        let dy = (y - (y0 as f64)).max(0.0).min(1.0);
+        for column in 0..width {
+            let x = ((column as f64) + 0.5) * scale - 0.5;
+            let x0 = x.max(0.0).min((nx - 1) as f64) as usize;
+            let x1 = (x0 + 1).min(nx - 1);
+            let dx = (x - (x0 as f64)).max(0.0).min(1.0);
+            let (mut sum, mut share) = (0.0, 0.0);
+            for corner in [
+                (x0, y0, (1.0 - dx) * (1.0 - dy)),
+                (x1, y0, dx * (1.0 - dy)),
+                (x0, y1, (1.0 - dx) * dy),
+                (x1, y1, dx * dy),
+            ] {
+                let fluid = solid[(corner.1 + 1) * (nx + 2) + corner.0 + 1] == 0;
+                if fluid || view == View::Speed {
+                    sum += corner.2 * data[corner.1 * nx + corner.0];
+                    share += corner.2;
+                }
+            }
+            if share > 0.0 {
+                let place = (sum / share - low) / (high - low);
+                pixels[row * width + column] = (place.max(0.0).min(1.0) * ((SHADES - 1) as f64) + 0.5) as u8;
+            }
+        }
+    }
+    let unit = simulation.plan.dx * scale;
+    for outline in simulation.plan.smooth.iter() {
+        for row in 0..field_height {
+            let y = (((field_height - 1 - row) as f64) + 0.5) * unit;
+            let cuts = outline.crossings(y);
+            let mut pair = 0;
+            while pair + 1 < cuts.len() {
+                let from = (cuts[pair] / unit - 0.5).ceil().max(0.0) as usize;
+                let to = ((cuts[pair + 1] / unit - 0.5).floor() + 1.0).max(0.0) as usize;
+                for column in from..to.min(width) {
+                    pixels[row * width + column] = BODY;
+                }
+                pair += 2;
+            }
+        }
+        let count = outline.points.len();
+        for index in 0..count {
+            let (a, b) = (outline.points[index], outline.points[(index + 1) % count]);
+            let reach = (((b.x - a.x).abs().max((b.y - a.y).abs()) / unit * 2.0) as usize) + 1;
+            for step in 0..reach {
+                let part = (step as f64) / (reach as f64);
+                let it = point(a.x + part * (b.x - a.x), a.y + part * (b.y - a.y));
+                let (column, up) = ((it.x / unit) as usize, (it.y / unit) as usize);
+                if column < width && up < field_height {
+                    pixels[(field_height - 1 - up) * width + column] = RIM;
+                }
+            }
+        }
+    }
+    let mut picture = Picture { width, height, pixels, palette: palette(view) };
+    let title = match view {
+        View::Speed => "SPEED M/S",
+        View::Vorticity => "VORTICITY 1/S",
+        View::Pressure => "PRESSURE PA",
+    };
+    let top = field_height + 10;
+    picture.write(10, top, title);
+    let (bar, from) = (200, 200);
+    let low_text = brief(low);
+    for column in 0..bar {
+        let shade = (column * (SHADES - 1) / (bar - 1)) as u8;
+        for row in 0..14 {
+            let place = (top + row) * width + from + 90 + column;
+            if from + 90 + column < width {
+                picture.pixels[place] = shade;
+            }
+        }
+    }
+    picture.write((from + 82).saturating_sub(12 * low_text.len()), top, &low_text);
+    picture.write(from + 98 + bar, top, &brief(high));
+    if width >= 760 {
+        let text = format!("RE {}", brief(simulation.plan.reynolds));
+        picture.write(width - 10 - 12 * text.len(), top, &text);
+    }
+    picture
+}
+
+pub fn brief(value: f64) -> String {
+    let size = value.abs();
+    if size == 0.0 {
+        "0".to_string()
+    } else if size >= 100000.0 || size < 0.001 {
+        format!("{:.1e}", value).replace("e", "E")
+    } else if size >= 100.0 {
+        format!("{:.0}", value)
+    } else if size >= 1.0 {
+        format!("{:.2}", value)
+    } else {
+        format!("{:.4}", value)
+    }
+}
+
+const LETTERS: &str = "0123456789.-/ACEGHIMNOPRSTUVY";
+const SHAPES: [[u8; 7]; 29] = [
+    [14, 17, 19, 21, 25, 17, 14],
+    [4, 12, 4, 4, 4, 4, 14],
+    [14, 17, 1, 2, 4, 8, 31],
+    [31, 2, 4, 2, 1, 17, 14],
+    [2, 6, 10, 18, 31, 2, 2],
+    [31, 16, 30, 1, 1, 17, 14],
+    [6, 8, 16, 30, 17, 17, 14],
+    [31, 1, 2, 4, 8, 8, 8],
+    [14, 17, 17, 14, 17, 17, 14],
+    [14, 17, 17, 15, 1, 2, 12],
+    [0, 0, 0, 0, 0, 12, 12],
+    [0, 0, 0, 31, 0, 0, 0],
+    [0, 1, 2, 4, 8, 16, 0],
+    [14, 17, 17, 31, 17, 17, 17],
+    [14, 17, 16, 16, 16, 17, 14],
+    [31, 16, 16, 30, 16, 16, 31],
+    [14, 17, 16, 23, 17, 17, 15],
+    [17, 17, 17, 31, 17, 17, 17],
+    [14, 4, 4, 4, 4, 4, 14],
+    [17, 27, 21, 21, 17, 17, 17],
+    [17, 17, 25, 21, 19, 17, 17],
+    [14, 17, 17, 17, 17, 17, 14],
+    [30, 17, 17, 30, 16, 16, 16],
+    [30, 17, 17, 30, 20, 18, 17],
+    [15, 16, 16, 14, 1, 1, 30],
+    [31, 4, 4, 4, 4, 4, 4],
+    [17, 17, 17, 17, 17, 17, 14],
+    [17, 17, 17, 17, 17, 10, 4],
+    [17, 17, 17, 10, 4, 4, 4],
+];
+const LETTER_D: [u8; 7] = [28, 18, 17, 17, 17, 18, 28];
+
+impl Picture {
+    fn write(&mut self, x: usize, y: usize, text: &str) {
+        let mut left = x;
+        for letter in text.bytes() {
+            let mut shape = [0u8; 7];
+            if letter == b'D' {
+                shape = LETTER_D;
+            }
+            for (index, known) in LETTERS.bytes().enumerate() {
+                if known == letter {
+                    shape = SHAPES[index];
+                }
+            }
+            for row in 0..14 {
+                for column in 0..10 {
+                    if shape[row / 2] & (16 >> (column / 2)) != 0 {
+                        let (px, py) = (left + column, y + row);
+                        if px < self.width && py < self.height {
+                            self.pixels[py * self.width + px] = INK;
+                        }
+                    }
+                }
+            }
+            left += 12;
+        }
+    }
+}

@@ -1,0 +1,206 @@
+use crate::json;
+use crate::json::Json;
+use crate::report;
+use crate::script;
+use crate::simulation::{Simulation, State};
+use std::io;
+use std::io::Write;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const WIDEST: usize = 420;
+const FRAME: u64 = 40;
+
+fn little(out: &mut Vec<u8>, value: u32) {
+    for shift in [0, 8, 16, 24] {
+        out.push(((value >> shift) & 255) as u8);
+    }
+}
+
+fn send(header: &str, payload: &[u8]) -> bool {
+    let mut out = Vec::with_capacity(12 + header.len() + payload.len());
+    out.extend_from_slice(b"FLB1");
+    little(&mut out, header.len() as u32);
+    little(&mut out, payload.len() as u32);
+    out.extend_from_slice(header.as_bytes());
+    out.extend_from_slice(payload);
+    let mut stdout = io::stdout();
+    stdout.write_all(&out).is_ok() && stdout.flush().is_ok()
+}
+
+fn fail(text: &str) -> bool {
+    let mut it = Json::new();
+    it.text("type", "error");
+    it.text("message", text);
+    send(&it.finish(), &[])
+}
+
+fn outlines(simulation: &Simulation) -> String {
+    let mut bodies = Vec::new();
+    for outline in simulation.plan.smooth.iter() {
+        let skip = outline.points.len() / 240 + 1;
+        let mut points = Vec::new();
+        for index in 0..outline.points.len() {
+            if index % skip == 0 {
+                let it = outline.points[index];
+                points.push(format!("[{},{}]", json::number(it.x), json::number(it.y)));
+            }
+        }
+        bodies.push(json::list(&points));
+    }
+    json::list(&bodies)
+}
+
+fn plane(out: &mut Vec<u8>, data: &[f64], nx: usize, columns: usize, rows: usize, skip: usize) -> f64 {
+    let mut top: f64 = 1e-300;
+    for value in data.iter() {
+        top = top.max(value.abs());
+    }
+    for row in 0..rows {
+        for column in 0..columns {
+            let value = data[(row * skip + skip / 2) * nx + column * skip + skip / 2];
+            let short = (value / top * 32000.0).round() as i32;
+            let bits = (short & 65535) as u32;
+            out.push((bits & 255) as u8);
+            out.push((bits >> 8) as u8);
+        }
+    }
+    top / 32000.0
+}
+
+fn frame(simulation: &Simulation, rate: f64, tag: &str) -> bool {
+    let fields = simulation.fields();
+    let skip = (fields.nx + WIDEST - 1) / WIDEST;
+    let (columns, rows) = (fields.nx / skip, fields.ny / skip);
+    let mut payload = Vec::with_capacity(columns * rows * 6);
+    let u = plane(&mut payload, &fields.u, fields.nx, columns, rows, skip);
+    let v = plane(&mut payload, &fields.v, fields.nx, columns, rows, skip);
+    let p = plane(&mut payload, &fields.pressure, fields.nx, columns, rows, skip);
+    let mut header = report::full(simulation);
+    header.text("type", "frame");
+    header.text("tag", tag);
+    header.count("columns", columns as u64);
+    header.count("rows", rows as u64);
+    header.number("spacing", simulation.plan.dx * (skip as f64));
+    header.number("u_scale", u);
+    header.number("v_scale", v);
+    header.number("p_scale", p);
+    header.number("steps_per_second", rate);
+    header.raw("outlines", &outlines(simulation));
+    if let Some(last) = simulation.monitor.samples.last() {
+        if !last.forces.is_empty() {
+            header.number("drag_now", last.forces[0].0);
+            header.number("lift_now", last.forces[0].1);
+        }
+    }
+    send(&header.finish(), &payload)
+}
+
+pub fn run(threads: usize) {
+    let inbox: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let post = inbox.clone();
+    thread::spawn(move || {
+        loop {
+            let mut line = String::new();
+            let more = match io::stdin().read_line(&mut line) {
+                Ok(count) => count > 0,
+                Err(_) => false,
+            };
+            if !more {
+                line = "stop".to_string();
+            }
+            if let Ok(mut lines) = post.lock() {
+                lines.push(line);
+            }
+            if !more {
+                break;
+            }
+        }
+    });
+
+    let mut current: Option<Simulation> = None;
+    let mut tag = String::new();
+    let mut paused = false;
+    let mut resting = false;
+    let mut batch = 1u64;
+    loop {
+        let mut lines = Vec::new();
+        if let Ok(mut waiting) = inbox.lock() {
+            std::mem::swap(&mut lines, &mut *waiting);
+        }
+        let mut wanted = None;
+        for line in lines.iter() {
+            let line = line.trim();
+            if line == "stop" {
+                return;
+            } else if line == "pause" {
+                paused = true;
+            } else if line == "resume" {
+                paused = false;
+            } else if let Some(text) = line.strip_prefix("load ") {
+                wanted = Some((text.to_string(), false));
+            } else if let Some(text) = line.strip_prefix("restart ") {
+                wanted = Some((text.to_string(), true));
+            }
+        }
+        if let Some((text, afresh)) = wanted {
+            let (name, text) = match text.split_once(' ') {
+                Some((name, text)) => (name.to_string(), text.to_string()),
+                None => (text.clone(), String::new()),
+            };
+            match load(&mut current, &text, afresh, threads) {
+                Ok(()) => {
+                    tag = name;
+                    resting = false;
+                    batch = 1;
+                }
+                Err(text) => {
+                    if !fail(&text) {
+                        return;
+                    }
+                }
+            }
+        }
+        let mut idle = true;
+        let mut broken = false;
+        if let Some(simulation) = current.as_mut() {
+            if !paused && !resting {
+                idle = false;
+                let began = Instant::now();
+                simulation.advance(batch);
+                let spent = began.elapsed().as_secs_f64().max(0.000001);
+                let rate = (batch as f64) / spent;
+                let fitting = (rate * (FRAME as f64) / 1000.0) as u64;
+                batch = fitting.max(1).min(batch * 4);
+                broken = simulation.is_broken();
+                if !broken && !frame(simulation, rate, &tag) {
+                    return;
+                }
+                resting = simulation.state() == State::Steady;
+            }
+        }
+        if broken {
+            current = None;
+            if !fail("the calculation became unstable; use more cells or a lower speed") {
+                return;
+            }
+        }
+        if idle {
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+fn load(current: &mut Option<Simulation>, text: &str, afresh: bool, threads: usize) -> Result<(), String> {
+    let wanted = script::parse(text)?;
+    if !afresh {
+        if let Some(simulation) = current.as_mut() {
+            if simulation.change_to(wanted.clone())? {
+                return Ok(());
+            }
+        }
+    }
+    *current = Some(Simulation::new(wanted, threads)?);
+    Ok(())
+}

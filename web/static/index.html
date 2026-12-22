@@ -1,0 +1,125 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rattle Fluid Lab</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+  <h1>Rattle Fluid Lab</h1>
+  <p id="status" role="status">Connecting to the engine</p>
+  <div class="actions">
+    <button id="pause" type="button">Pause</button>
+    <button id="restart" type="button">Restart</button>
+    <button id="save" type="button" class="main">Save experiment</button>
+  </div>
+</header>
+
+<main>
+  <section id="controls" aria-label="Experiment settings">
+    <div class="tabs" role="tablist">
+      <button type="button" role="tab" id="tab-controls" aria-selected="true" aria-controls="pane-controls">Controls</button>
+      <button type="button" role="tab" id="tab-script" aria-selected="false" aria-controls="pane-script">Script</button>
+    </div>
+
+    <div id="pane-controls" role="tabpanel" aria-labelledby="tab-controls">
+      <fieldset>
+        <legend>Fluid</legend>
+        <label>Liquid or gas <select id="fluid"></select></label>
+        <div class="pair">
+          <label>Density <span class="unit">kg/m³</span><input id="density" type="number" min="0" step="any"></label>
+          <label>Viscosity <span class="unit">mPa·s</span><input id="viscosity" type="number" min="0" step="any"></label>
+        </div>
+        <label for="speed">Speed <span class="unit">m/s</span></label>
+        <div class="slide"><input id="speed-slide" type="range" min="-4" max="1" step="0.01" aria-label="Speed, logarithmic"><input id="speed" type="number" min="0" step="any"></div>
+      </fieldset>
+      <fieldset>
+        <legend>Object</legend>
+        <label>Shape <select id="shape">
+          <option value="circle">Circle</option><option value="airfoil">Wing section</option>
+          <option value="rectangle">Rectangle</option><option value="ellipse">Ellipse</option>
+          <option value="triangle">Triangle</option><option value="teardrop">Teardrop</option>
+          <option value="regular">Regular polygon</option><option value="plate">Flat plate</option>
+          <option value="polygon">Drawn by hand</option>
+        </select></label>
+        <div id="sizes" class="pair"></div>
+        <label for="angle">Angle <span class="unit">degrees</span></label>
+        <div class="slide"><input id="angle-slide" type="range" min="-90" max="90" step="1" aria-label="Angle"><input id="angle" type="number" min="-180" max="180" step="any"></div>
+        <div class="row"><button id="draw" type="button">Draw a shape</button><button id="centre" type="button">Centre it</button></div>
+      </fieldset>
+      <fieldset>
+        <legend>Material</legend>
+        <label>Material <select id="material"></select></label>
+        <div class="pair">
+          <label>Strength <span class="unit">MPa</span><input id="strength" type="number" min="0" step="any"></label>
+          <label>Roughness <span class="unit">mm</span><input id="roughness" type="number" min="0" step="any"></label>
+          <label>Span <span class="unit">m</span><input id="span" type="number" min="0" step="any"></label>
+        </div>
+        <p class="hint" id="roughness-note"></p>
+      </fieldset>
+      <fieldset>
+        <legend>Precision</legend>
+        <div class="choice" id="quality">
+          <button type="button" data-cells="16">Draft</button><button type="button" data-cells="32">Normal</button><button type="button" data-cells="64">Fine</button>
+        </div>
+        <label>Cells across the object <input id="cells" type="number" min="8" max="400" step="1"></label>
+      </fieldset>
+    </div>
+
+    <div id="pane-script" role="tabpanel" aria-labelledby="tab-script" hidden>
+      <label for="script">What the engine runs. Edit it, or paste one written by an agent.</label>
+      <textarea id="script" spellcheck="false"></textarea>
+      <button id="run-script" type="button" class="main">Run this script</button>
+      <details><summary>Script language</summary><pre id="spec"></pre></details>
+    </div>
+  </section>
+
+  <section id="stage" aria-label="Flow">
+    <div class="bar">
+      <div class="choice" id="views">
+        <button type="button" data-view="speed" aria-pressed="true">Speed</button><button type="button" data-view="vorticity" aria-pressed="false">Swirl</button><button type="button" data-view="pressure" aria-pressed="false">Pressure</button>
+      </div>
+      <label class="tick"><input id="tracers" type="checkbox" checked> Tracers</label>
+      <div id="legend"><span id="low"></span><canvas id="ramp" width="160" height="10"></canvas><span id="high"></span></div>
+    </div>
+    <div id="view">
+      <canvas id="flow"></canvas><canvas id="over"></canvas>
+      <div id="probe" hidden></div>
+    </div>
+    <p id="tip" class="hint">Drag the object to move it. The flow keeps running and adapts.</p>
+    <div id="problem" role="alert" hidden><p></p><button type="button" hidden></button></div>
+    <ul id="warnings"></ul>
+  </section>
+
+  <section id="readings" aria-label="Results">
+    <div class="tile lead"><h2>Drag</h2><p id="drag">–</p><small id="drag-coefficient"></small></div>
+    <div class="tile"><h2>Lift</h2><p id="lift">–</p><small id="lift-coefficient"></small></div>
+    <div class="tile"><h2>Reynolds number</h2><p id="reynolds">–</p><small id="regime"></small></div>
+    <div class="tile"><h2>Vortex frequency</h2><p id="frequency">–</p><small id="strouhal"></small></div>
+    <div class="tile"><h2>Would it hold?</h2><p id="verdict">–</p><small id="stress"></small></div>
+    <figure><figcaption>Drag coefficient over time</figcaption><canvas id="chart-drag"></canvas></figure>
+    <figure><figcaption>Lift coefficient over time</figcaption><canvas id="chart-lift"></canvas></figure>
+  </section>
+</main>
+
+<section id="archive" aria-labelledby="archive-title">
+  <div class="bar">
+    <h2 id="archive-title">Saved experiments</h2>
+    <div class="export">
+      <label>Data <select id="content"><option value="results">Results</option><option value="forces">Forces over time</option><option value="field">Flow field</option></select></label>
+      <label>Format <select id="format"><option value="csv">CSV</option><option value="xlsx">Excel</option><option value="sql">SQL</option></select></label>
+      <button id="export-all" type="button">Download all</button>
+    </div>
+  </div>
+  <p class="hint" id="export-note"></p>
+  <div class="scroll"><table>
+    <thead><tr><th>Name</th><th>Shape</th><th>Fluid</th><th class="n">Speed (m/s)</th><th class="n">Re</th><th class="n">Drag coef.</th><th class="n">Lift coef.</th><th>Flow</th><th>Holds?</th><th></th></tr></thead>
+    <tbody id="rows"></tbody>
+  </table></div>
+</section>
+<script type="module" src="/static/app.js"></script>
+</body>
+</html>

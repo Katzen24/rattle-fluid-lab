@@ -1,0 +1,223 @@
+use crate::json;
+use crate::json::Json;
+use crate::reference;
+use crate::script;
+use crate::simulation::{Simulation, State};
+
+struct Check {
+    case: &'static str,
+    quantity: String,
+    value: f64,
+    low: f64,
+    high: f64,
+    source: &'static str,
+}
+
+const EXACT: &str = "exact solution";
+const GHIA: &str = "Ghia, Ghia and Shin 1982";
+const TUREK: &str = "Schafer and Turek 1996";
+
+pub fn run(case: &str, threads: usize) -> Result<(), String> {
+    let known = ["all", "channel", "cavity", "cylinder-steady", "cylinder-shedding"];
+    if !known.contains(&case) {
+        return Err(format!("unknown case `{}`; use {}", case, known.join(", ")));
+    }
+    let mut checks = Vec::new();
+    if case == "all" || case == "channel" {
+        channel(&mut checks, threads)?;
+    }
+    if case == "all" || case == "cavity" {
+        cavity(&mut checks, threads)?;
+    }
+    if case == "all" || case == "cylinder-steady" {
+        cylinder(&mut checks, threads, false)?;
+    }
+    if case == "all" || case == "cylinder-shedding" {
+        cylinder(&mut checks, threads, true)?;
+    }
+    let mut rows = Vec::new();
+    let mut passed = true;
+    for check in checks.iter() {
+        let good = check.value >= check.low && check.value <= check.high;
+        passed = passed && good;
+        let mut row = Json::new();
+        row.text("case", check.case);
+        row.text("quantity", &check.quantity);
+        row.number("value", check.value);
+        row.number("low", check.low);
+        row.number("high", check.high);
+        row.raw("inside", if good { "true" } else { "false" });
+        row.text("source", check.source);
+        rows.push(row.finish());
+    }
+    let mut out = Json::new();
+    out.raw("passed", if passed { "true" } else { "false" });
+    out.raw("checks", &json::list(&rows));
+    crate::cli::say(&out.finish(), true);
+    if passed { Ok(()) } else { Err("some results are outside their reference range".to_string()) }
+}
+
+fn solve(text: &str, threads: usize) -> Result<Simulation, String> {
+    eprintln!("solving: {}", text);
+    let mut simulation = Simulation::new(script::parse(text)?, threads)?;
+    simulation.run(false)?;
+    if simulation.state() == State::Developing {
+        return Err(format!("this case did not settle: {}", text));
+    }
+    Ok(simulation)
+}
+
+fn channel(checks: &mut Vec<Check>, threads: usize) -> Result<(), String> {
+    let mut errors: Vec<f64> = Vec::new();
+    for cells in [10, 20, 40] {
+        let text = format!(
+            "fluid custom density=1 viscosity=0.05; flow speed=1; scene channel height=1 length=5; \
+             grid cells={} step=0.04; run passes=200",
+            cells
+        );
+        let simulation = solve(&text, threads)?;
+        let fields = simulation.fields();
+        let column = fields.nx * 4 / 5;
+        let (mut gap, mut size) = (0.0, 0.0);
+        for y in 0..fields.ny {
+            let place = ((y as f64) + 0.5) / (fields.ny as f64);
+            let exact = 6.0 * place * (1.0 - place);
+            let it = fields.u[y * fields.nx + column] - exact;
+            gap += it * it;
+            size += exact * exact;
+        }
+        errors.push((gap / size).sqrt());
+        if cells == 40 {
+            let middle = fields.ny / 2;
+            let (a, b) = (fields.nx * 3 / 5, fields.nx * 9 / 10);
+            let fall = fields.pressure[middle * fields.nx + a] - fields.pressure[middle * fields.nx + b];
+            let slope = fall / (((b - a) as f64) * simulation.plan.dx);
+            checks.push(Check {
+                case: "channel",
+                quantity: "pressure drop / exact pressure drop".to_string(),
+                value: slope / (12.0 * 0.05),
+                low: 0.995,
+                high: 1.005,
+                source: EXACT,
+            });
+        }
+    }
+    for index in 0..3 {
+        checks.push(Check {
+            case: "channel",
+            quantity: format!("velocity profile error with {} cells", 10 << index),
+            value: errors[index],
+            low: 0.0,
+            high: [0.02, 0.005, 0.00125][index],
+            source: EXACT,
+        });
+    }
+    checks.push(Check {
+        case: "channel",
+        quantity: "observed order of accuracy".to_string(),
+        value: (errors[0] / errors[2]).ln() / 4.0f64.ln(),
+        low: 1.7,
+        high: 2.5,
+        source: EXACT,
+    });
+    Ok(())
+}
+
+fn between(data: &[f64], count: usize, place: f64, first: f64, last: f64) -> f64 {
+    let x = place * (count as f64) - 0.5;
+    if x < 0.0 {
+        return first + (data[0] - first) * (x + 0.5) * 2.0;
+    }
+    if x > (count - 1) as f64 {
+        return data[count - 1] + (last - data[count - 1]) * (x - ((count - 1) as f64)) * 2.0;
+    }
+    let index = (x as usize).min(count - 2);
+    data[index] + (x - (index as f64)) * (data[index + 1] - data[index])
+}
+
+pub fn centrelines(simulation: &Simulation) -> (Vec<f64>, Vec<f64>) {
+    let fields = simulation.fields();
+    let count = fields.nx;
+    let speed = simulation.script.speed;
+    let half = count / 2;
+    let (mut u, mut v) = (Vec::new(), Vec::new());
+    for index in 0..count {
+        u.push(0.5 * (fields.u[index * count + half - 1] + fields.u[index * count + half]) / speed);
+        v.push(0.5 * (fields.v[(half - 1) * count + index] + fields.v[half * count + index]) / speed);
+    }
+    (u, v)
+}
+
+fn cavity(checks: &mut Vec<Check>, threads: usize) -> Result<(), String> {
+    for index in 0..reference::GHIA.len() {
+        let known = &reference::GHIA[index];
+        let text = format!(
+            "fluid custom density=1 viscosity={}; flow speed=1; scene cavity height=1; grid cells=128 step=0.1; \
+             run passes=400",
+            1.0 / known.reynolds
+        );
+        let simulation = solve(&text, threads)?;
+        let (u, v) = centrelines(&simulation);
+        let (mut total, mut count) = (0.0, 0.0);
+        let mut rows = Vec::new();
+        for place in 0..17 {
+            let ours = between(&u, u.len(), reference::GHIA_Y[place], 0.0, 1.0);
+            let gap = ours - known.u[place];
+            total += gap * gap;
+            count += 1.0;
+            rows.push(format!("u {} {} {:.5}", reference::GHIA_Y[place], known.u[place], ours));
+            let ours = between(&v, v.len(), reference::GHIA_X[place], 0.0, 0.0);
+            rows.push(format!("v {} {} {:.5}", reference::GHIA_X[place], known.v[place], ours));
+            if known.misprint != Some(place) {
+                let gap = ours - known.v[place];
+                total += gap * gap;
+                count += 1.0;
+            }
+        }
+        for row in rows.iter() {
+            eprintln!("cavity {} {}", known.reynolds, row);
+        }
+        checks.push(Check {
+            case: "cavity",
+            quantity: format!("RMS velocity difference at Re {}, in lid speeds", known.reynolds),
+            value: (total / count).sqrt(),
+            low: 0.0,
+            high: 0.01,
+            source: GHIA,
+        });
+    }
+    Ok(())
+}
+
+fn cylinder(checks: &mut Vec<Check>, threads: usize, shedding: bool) -> Result<(), String> {
+    let (speed, cells, step) = if shedding { (1.0, 50, 0.05) } else { (0.2, 40, 0.04) };
+    let text = format!(
+        "fluid custom density=1 viscosity=0.001; flow speed={} profile=parabolic; \
+         scene channel height=0.41 length=2.2; shape circle diameter=0.1 at=(0.2,0.2); \
+         grid cells={} step={}; run passes=200",
+        speed, cells, step
+    );
+    let simulation = solve(&text, threads)?;
+    let outcome = simulation.outcome();
+    let body = &outcome.bodies[0];
+    let case = if shedding { "cylinder-shedding" } else { "cylinder-steady" };
+    let mut add = |quantity: &str, value: f64, range: (f64, f64), slack: f64| {
+        checks.push(Check {
+            case,
+            quantity: quantity.to_string(),
+            value,
+            low: range.0 - slack * range.0,
+            high: range.1 + slack * range.1,
+            source: TUREK,
+        });
+    };
+    if shedding {
+        add("largest drag coefficient", body.drag_coefficient.high, reference::SHEDDING_DRAG, 0.0);
+        add("largest lift coefficient", body.lift_coefficient.high, reference::SHEDDING_LIFT, 0.0);
+        add("Strouhal number", outcome.strouhal.unwrap_or(0.0), reference::SHEDDING_STROUHAL, 0.0);
+    } else {
+        add("drag coefficient", body.drag_coefficient.mean, reference::STEADY_DRAG, 0.0);
+        add("lift coefficient", body.lift_coefficient.mean, reference::STEADY_LIFT, 0.0);
+    }
+    Ok(())
+}

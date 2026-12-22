@@ -1,0 +1,342 @@
+use crate::catalog;
+use crate::gif::Gif;
+use crate::guide;
+use crate::json;
+use crate::json::Json;
+use crate::picture;
+use crate::picture::View;
+use crate::plan;
+use crate::png;
+use crate::report;
+use crate::script;
+use crate::simulation::{Simulation, State};
+use crate::stream;
+use crate::validation;
+use std::fs;
+use std::io;
+use std::io::{Read, Write};
+
+struct Options {
+    script: Option<String>,
+    word: Option<String>,
+    image: Option<String>,
+    gif: Option<String>,
+    history: Option<String>,
+    field: Option<String>,
+    view: View,
+    width: usize,
+    quiet: bool,
+    threads: usize,
+}
+
+pub fn run() {
+    let mut arguments: Vec<String> = std::env::args().collect();
+    if arguments.len() < 2 {
+        say(guide::HELP, false);
+        return;
+    }
+    arguments.remove(0);
+    let command = arguments.remove(0);
+    if let Err(text) = dispatch(&command, &arguments) {
+        eprintln!("error: {}", text);
+        std::process::exit(1);
+    }
+}
+
+fn dispatch(command: &str, arguments: &[String]) -> Result<(), String> {
+    let options = options(arguments)?;
+    match command {
+        "run" => solve(&options),
+        "check" => {
+            let script = script::parse(&source(&options)?)?;
+            let plan = plan::plan(&script)?;
+            say(&report::plan(&script, &plan).finish(), true);
+            Ok(())
+        }
+        "converge" => converge(&options),
+        "validate" => {
+            let case = match &options.word {
+                Some(word) => word.clone(),
+                None => "all".to_string(),
+            };
+            validation::run(&case, options.threads)
+        }
+        "stream" => {
+            stream::run(options.threads);
+            Ok(())
+        }
+        "catalog" => {
+            say(&list_catalog(), true);
+            Ok(())
+        }
+        "spec" => {
+            say(guide::SPEC, false);
+            Ok(())
+        }
+        "help" | "--help" | "-h" => {
+            say(guide::HELP, false);
+            Ok(())
+        }
+        _ => Err(format!("unknown command `{}`; see `fluidlab help`", command)),
+    }
+}
+
+fn options(arguments: &[String]) -> Result<Options, String> {
+    let threads = match std::thread::available_parallelism() {
+        Ok(count) => count.get().min(16),
+        Err(_) => 1,
+    };
+    let mut out = Options {
+        script: None,
+        word: None,
+        image: None,
+        gif: None,
+        history: None,
+        field: None,
+        view: View::Speed,
+        width: 960,
+        quiet: false,
+        threads,
+    };
+    let mut index = 0;
+    while index < arguments.len() {
+        let name = arguments[index].clone();
+        index += 1;
+        if name == "--quiet" {
+            out.quiet = true;
+            continue;
+        }
+        if !name.starts_with("-") || name == "-" {
+            if out.word.is_some() {
+                return Err(format!("unexpected argument `{}`", name));
+            }
+            out.word = Some(name);
+            continue;
+        }
+        if index >= arguments.len() {
+            return Err(format!("`{}` needs a value", name));
+        }
+        let value = arguments[index].clone();
+        index += 1;
+        match name.as_str() {
+            "-e" => out.script = Some(value),
+            "--image" => out.image = Some(value),
+            "--gif" => out.gif = Some(value),
+            "--history" => out.history = Some(value),
+            "--field" => out.field = Some(value),
+            "--view" => {
+                out.view = match picture::view(&value) {
+                    Some(view) => view,
+                    None => return Err(format!("unknown view `{}`; use speed, vorticity or pressure", value)),
+                }
+            }
+            "--width" => out.width = whole(&name, &value, 320, 4000)?,
+            "--threads" => out.threads = whole(&name, &value, 1, 256)?,
+            _ => return Err(format!("unknown option `{}`", name)),
+        }
+    }
+    Ok(out)
+}
+
+fn whole(name: &str, value: &str, low: usize, high: usize) -> Result<usize, String> {
+    match value.parse::<usize>() {
+        Ok(number) if number >= low && number <= high => Ok(number),
+        _ => Err(format!("`{}` takes a whole number from {} to {}", name, low, high)),
+    }
+}
+
+fn source(options: &Options) -> Result<String, String> {
+    if let Some(text) = &options.script {
+        return Ok(text.clone());
+    }
+    match &options.word {
+        None => Err("this command needs a script file, `-` or -e 'script'".to_string()),
+        Some(name) if name == "-" => {
+            let mut text = String::new();
+            match io::stdin().read_to_string(&mut text) {
+                Ok(_) => Ok(text),
+                Err(_) => Err("can't read standard input".to_string()),
+            }
+        }
+        Some(name) => match fs::read_to_string(name.as_str()) {
+            Ok(text) => Ok(text),
+            Err(_) => Err(format!("can't read `{}`", name)),
+        },
+    }
+}
+
+fn save(name: &str, bytes: &[u8]) -> Result<(), String> {
+    match fs::write(name, bytes) {
+        Ok(()) => Ok(()),
+        Err(_) => Err(format!("can't write `{}`", name)),
+    }
+}
+
+fn solve(options: &Options) -> Result<(), String> {
+    let script = script::parse(&source(options)?)?;
+    let mut simulation = Simulation::new(script, options.threads)?;
+    if !options.quiet {
+        for text in simulation.plan.warnings.iter() {
+            eprintln!("warning: {}", text);
+        }
+        eprintln!(
+            "Re {:.4}, grid {} x {}, {:.0} steps per flow time",
+            simulation.plan.reynolds, simulation.plan.nx, simulation.plan.ny, simulation.plan.flow_steps
+        );
+    }
+    simulation.run(!options.quiet)?;
+    if simulation.state() == State::Developing && !options.quiet {
+        eprintln!("warning: the flow is still developing, so the forces are not final; raise `run passes=`");
+    }
+    say(&report::full(&simulation).finish(), true);
+    if let Some(name) = &options.history {
+        save(name, history(&simulation).as_bytes())?;
+    }
+    if let Some(name) = &options.field {
+        save(name, field(&simulation).as_bytes())?;
+    }
+    if let Some(name) = &options.image {
+        save(name, &png::encode(&picture::draw(&simulation, options.view, options.width)))?;
+    }
+    if let Some(name) = &options.gif {
+        let bytes = animate(&mut simulation, options)?;
+        save(name, &bytes)?;
+    }
+    Ok(())
+}
+
+fn animate(simulation: &mut Simulation, options: &Options) -> Result<Vec<u8>, String> {
+    let frames = 48;
+    let period = match simulation.outcome().strouhal {
+        Some(value) => 1.0 / value,
+        None => 8.0,
+    };
+    let fresh = simulation.state() != State::Periodic;
+    if fresh {
+        let again = simulation.script.clone();
+        *simulation = Simulation::new(again, options.threads)?;
+    }
+    let steps = ((period * 2.0 * simulation.plan.flow_steps / (frames as f64)) as u64).max(1);
+    let mut gif = Gif::new(&picture::draw(simulation, options.view, options.width));
+    for _ in 0..frames {
+        simulation.advance(steps);
+        gif.add(&picture::draw(simulation, options.view, options.width), 5);
+    }
+    Ok(gif.finish())
+}
+
+fn history(simulation: &Simulation) -> String {
+    let mut out = String::from("seconds,flow_times");
+    for body in 0..simulation.plan.outlines.len() {
+        out.push_str(&format!(",drag_coefficient_{},lift_coefficient_{}", body + 1, body + 1));
+    }
+    out.push('\n');
+    let unit = simulation.plan.flow_steps * simulation.plan.dt;
+    for sample in simulation.monitor.samples.iter() {
+        out.push_str(&format!("{},{}", json::number(sample.time * unit), json::number(sample.time)));
+        for force in sample.forces.iter() {
+            out.push_str(&format!(",{},{}", json::number(force.0), json::number(force.1)));
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn field(simulation: &Simulation) -> String {
+    let fields = simulation.fields();
+    let mut out = String::from("x_m,y_m,u_m_per_s,v_m_per_s,pressure_pa,solid\n");
+    for y in 0..fields.ny {
+        for x in 0..fields.nx {
+            let cell = y * fields.nx + x;
+            let solid = simulation.lattice.body_of[(y + 1) * (fields.nx + 2) + x + 1] != 0;
+            out.push_str(&format!(
+                "{},{},{},{},{},{}\n",
+                json::number(((x as f64) + 0.5) * simulation.plan.dx),
+                json::number(((y as f64) + 0.5) * simulation.plan.dx),
+                json::number(fields.u[cell]),
+                json::number(fields.v[cell]),
+                json::number(fields.pressure[cell]),
+                if solid { 1 } else { 0 }
+            ));
+        }
+    }
+    out
+}
+
+fn converge(options: &Options) -> Result<(), String> {
+    let script = script::parse(&source(options)?)?;
+    if script.bodies.is_empty() {
+        return Err("`converge` compares forces, so the script needs a shape".to_string());
+    }
+    let fine = script.cells;
+    let mut drags: Vec<f64> = Vec::new();
+    let mut rows = Vec::new();
+    for ratio in [2.25, 1.5, 1.0] {
+        let mut it = script.clone();
+        it.cells = fine / ratio;
+        it.cell_size = script.cell_size.map(|size| size * ratio);
+        let mut simulation = Simulation::new(it, options.threads)?;
+        simulation.run(false)?;
+        let outcome = simulation.outcome();
+        let body = &outcome.bodies[0];
+        if outcome.state == State::Developing {
+            return Err("the flow did not settle on every grid; raise `run passes=`".to_string());
+        }
+        let mut row = Json::new();
+        row.number("cells", simulation.plan.cells);
+        row.number("drag_coefficient", body.drag_coefficient.mean);
+        row.number("lift_coefficient", body.lift_coefficient.mean);
+        rows.push(row.finish());
+        drags.push(body.drag_coefficient.mean);
+        if !options.quiet {
+            eprintln!("  {:.0} cells: drag coefficient {:.5}", simulation.plan.cells, body.drag_coefficient.mean);
+        }
+    }
+    let (coarse, close) = (drags[1] - drags[0], drags[2] - drags[1]);
+    let mut order = 1.0;
+    if coarse * close > 0.0 {
+        order = ((coarse / close).ln() / 1.5f64.ln()).max(1.0).min(2.0);
+    }
+    let error = close.abs() / (1.5f64.powf(order) - 1.0);
+    let mut out = Json::new();
+    out.raw("grids", &json::list(&rows));
+    out.number("order", order);
+    out.number("drag_error_estimate", error);
+    out.number("drag_error_percent", 100.0 * error / drags[2].abs().max(1e-12));
+    say(&out.finish(), true);
+    Ok(())
+}
+
+fn list_catalog() -> String {
+    let mut fluids = Vec::new();
+    for it in catalog::FLUIDS.iter() {
+        let mut row = Json::new();
+        row.text("name", it.name);
+        row.number("density", it.density);
+        row.number("viscosity", it.viscosity);
+        row.text("note", it.note);
+        fluids.push(row.finish());
+    }
+    let mut materials = Vec::new();
+    for it in catalog::MATERIALS.iter() {
+        let mut row = Json::new();
+        row.text("name", it.name);
+        row.number("strength_mpa", it.strength);
+        row.number("roughness_mm", it.roughness);
+        row.text("note", it.note);
+        materials.push(row.finish());
+    }
+    let mut out = Json::new();
+    out.raw("fluids", &json::list(&fluids));
+    out.raw("materials", &json::list(&materials));
+    out.finish()
+}
+
+pub fn say(text: &str, line: bool) {
+    let mut out = std::io::stdout();
+    let _ = out.write_all(text.as_bytes());
+    if line {
+        let _ = out.write_all(b"\n");
+    }
+    let _ = out.flush();
+}

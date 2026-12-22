@@ -1,0 +1,8 @@
+fluid seawater
+flow speed=6mm/s
+scene tunnel length=0.4 height=0.16
+shape circle diameter=1cm at=(0.08,0.095)
+shape circle diameter=1cm at=(0.08,0.065)
+material abs span=0.2
+grid cells=16
+run passes=80

@@ -1,0 +1,5 @@
+fluid glycerin
+flow speed=1
+scene cavity height=0.1
+grid cells=96
+run passes=200

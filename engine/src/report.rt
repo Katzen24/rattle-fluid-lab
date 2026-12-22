@@ -1,0 +1,92 @@
+use crate::json;
+use crate::json::Json;
+use crate::monitor::Range;
+use crate::plan::Plan;
+use crate::script::{Scene, Script};
+use crate::simulation::{Simulation, State};
+
+fn scene(script: &Script) -> &'static str {
+    match script.scene {
+        Scene::Tunnel => "tunnel",
+        Scene::Channel => "channel",
+        Scene::Cavity => "cavity",
+    }
+}
+
+pub fn state(it: State) -> &'static str {
+    match it {
+        State::Developing => "developing",
+        State::Steady => "steady",
+        State::Periodic => "periodic",
+    }
+}
+
+pub fn plan(script: &Script, plan: &Plan) -> Json {
+    let mut out = Json::new();
+    out.text("scene", scene(script));
+    out.text("fluid", &script.fluid);
+    out.number("density", script.density);
+    out.number("viscosity", script.viscosity);
+    out.number("speed", script.speed);
+    out.number("reynolds", plan.reynolds);
+    out.number("reference_length", plan.reference);
+    out.number("cells", plan.cells);
+    out.raw("grid", &format!("[{},{}]", plan.nx, plan.ny));
+    out.number("cell_size", plan.dx);
+    out.number("time_step", plan.dt);
+    out.number("scene_length", plan.dx * (plan.nx as f64));
+    out.number("scene_height", plan.dx * (plan.ny as f64));
+    if !script.bodies.is_empty() {
+        out.number("blockage", plan.blockage);
+        out.text("material", &script.material);
+        out.number("strength_mpa", script.strength);
+        out.number("roughness", script.roughness);
+        out.number("roughness_in_cells", script.roughness / plan.dx);
+        out.number("span", script.span);
+    }
+    let mut warnings = Vec::new();
+    for text in plan.warnings.iter() {
+        warnings.push(json::quoted(text));
+    }
+    out.raw("warnings", &json::list(&warnings));
+    out
+}
+
+fn range(out: &mut Json, name: &str, it: &Range) {
+    out.number(name, it.mean);
+    out.number(&format!("{}_min", name), it.low);
+    out.number(&format!("{}_max", name), it.high);
+}
+
+pub fn full(simulation: &Simulation) -> Json {
+    let outcome = simulation.outcome();
+    let mut out = plan(&simulation.script, &simulation.plan);
+    out.text("state", state(outcome.state));
+    out.count("steps", simulation.steps);
+    out.number("flow_times", simulation.flow_times());
+    out.number("seconds", simulation.seconds());
+    out.number("change", simulation.change);
+    match outcome.strouhal {
+        Some(value) => out.number("strouhal", value),
+        None => out.raw("strouhal", "null"),
+    }
+    match outcome.frequency {
+        Some(value) => out.number("frequency_hz", value),
+        None => out.raw("frequency_hz", "null"),
+    }
+    let mut bodies = Vec::new();
+    for body in outcome.bodies.iter() {
+        let mut it = Json::new();
+        it.text("shape", &body.kind);
+        range(&mut it, "drag_coefficient", &body.drag_coefficient);
+        range(&mut it, "lift_coefficient", &body.lift_coefficient);
+        it.number("drag_n_per_m", body.drag);
+        it.number("lift_n_per_m", body.lift);
+        it.number("stress_mpa", body.load.stress);
+        it.number("safety_factor", body.load.safety);
+        it.text("strength_verdict", body.load.verdict);
+        bodies.push(it.finish());
+    }
+    out.raw("bodies", &json::list(&bodies));
+    out
+}

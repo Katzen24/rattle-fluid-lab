@@ -1,0 +1,24 @@
+#![dialect(Rust)]
+
+mod catalog;
+mod cli;
+mod geometry;
+mod gif;
+mod guide;
+mod json;
+mod lattice;
+mod monitor;
+mod picture;
+mod plan;
+mod png;
+mod reference;
+mod report;
+mod script;
+mod simulation;
+mod stream;
+mod structure;
+mod validation;
+
+fn main() {
+    cli::run();
+}

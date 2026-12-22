@@ -1,0 +1,555 @@
+use crate::catalog;
+use crate::geometry;
+use crate::geometry::{Outline, Point, point};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Scene {
+    Tunnel,
+    Channel,
+    Cavity,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Body {
+    pub kind: String,
+    pub outline: Outline,
+    pub angle: f64,
+    pub at: Option<Point>,
+    pub reference: Option<f64>,
+    pub thinnest: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Script {
+    pub fluid: String,
+    pub density: f64,
+    pub viscosity: f64,
+    pub speed: f64,
+    pub parabolic: bool,
+    pub scene: Scene,
+    pub length: Option<f64>,
+    pub height: Option<f64>,
+    pub upstream: Option<f64>,
+    pub bodies: Vec<Body>,
+    pub cells: f64,
+    pub cell_size: Option<f64>,
+    pub lattice_speed: f64,
+    pub flow_times: f64,
+    pub material: String,
+    pub strength: f64,
+    pub roughness: f64,
+    pub span: f64,
+}
+
+struct Word {
+    text: String,
+    line: usize,
+    column: usize,
+}
+
+struct Setting {
+    key: String,
+    value: String,
+    line: usize,
+    column: usize,
+    used: bool,
+}
+
+struct Statement {
+    verb: Word,
+    name: Option<Word>,
+    settings: Vec<Setting>,
+}
+
+const VERBS: [&str; 7] = ["fluid", "flow", "scene", "shape", "grid", "run", "material"];
+const KINDS: [&str; 9] =
+    ["circle", "ellipse", "rectangle", "triangle", "regular", "plate", "teardrop", "airfoil", "polygon"];
+
+pub fn empty() -> Script {
+    Script {
+        fluid: "water".to_string(),
+        density: 998.2,
+        viscosity: 0.001002,
+        speed: 0.0,
+        parabolic: false,
+        scene: Scene::Tunnel,
+        length: None,
+        height: None,
+        upstream: None,
+        bodies: Vec::new(),
+        cells: 32.0,
+        cell_size: None,
+        lattice_speed: 0.08,
+        flow_times: 120.0,
+        material: "steel".to_string(),
+        strength: 250.0,
+        roughness: 0.0,
+        span: 1.0,
+    }
+}
+
+pub fn parse(text: &str) -> Result<Script, String> {
+    let mut script = empty();
+    let mut moving = false;
+    for statement in statements(text)?.iter_mut() {
+        apply(&mut script, statement, &mut moving)?;
+        for setting in statement.settings.iter() {
+            if !setting.used {
+                return Err(at(
+                    setting.line,
+                    setting.column,
+                    &format!("`{}` has no setting `{}`", statement.verb.text, setting.key),
+                ));
+            }
+        }
+    }
+    if !moving {
+        return Err("the script needs a speed, as in `flow speed=0.02`".to_string());
+    }
+    if script.scene == Scene::Tunnel && script.bodies.is_empty() {
+        return Err("a tunnel needs a shape, as in `shape circle diameter=0.1`".to_string());
+    }
+    if script.scene == Scene::Cavity && !script.bodies.is_empty() {
+        return Err("a cavity takes no shape; use `scene tunnel` or `scene channel`".to_string());
+    }
+    if script.scene != Scene::Tunnel && script.height.is_none() {
+        return Err("this scene needs a height, as in `scene channel height=0.4 length=2`".to_string());
+    }
+    Ok(script)
+}
+
+fn at(line: usize, column: usize, text: &str) -> String {
+    format!("line {}, column {}: {}", line, column, text)
+}
+
+fn words(text: &str) -> Vec<Vec<Word>> {
+    let mut lines: Vec<Vec<Word>> = Vec::new();
+    let mut row: Vec<Word> = Vec::new();
+    let mut word = String::new();
+    let (mut line, mut column, mut start) = (1, 0, 1);
+    let mut depth = 0;
+    let mut skipping = false;
+    for letter in text.chars() {
+        column += 1;
+        let ends = letter == '\n' || (letter == ';' && !skipping);
+        if letter == '#' {
+            skipping = true;
+        }
+        let blank = skipping || ends || (letter.is_whitespace() && depth == 0);
+        if blank {
+            if !word.is_empty() {
+                row.push(Word { text: word, line, column: start });
+                word = String::new();
+            }
+        } else if !letter.is_whitespace() {
+            if word.is_empty() {
+                start = column;
+            }
+            if letter == '(' || letter == '[' {
+                depth += 1;
+            }
+            if (letter == ')' || letter == ']') && depth > 0 {
+                depth -= 1;
+            }
+            word.push(letter);
+        }
+        if ends {
+            depth = 0;
+            lines.push(row);
+            row = Vec::new();
+            if letter == '\n' {
+                skipping = false;
+                line += 1;
+                column = 0;
+            }
+        }
+    }
+    if !word.is_empty() {
+        row.push(Word { text: word, line, column: start });
+    }
+    lines.push(row);
+    lines
+}
+
+fn statements(text: &str) -> Result<Vec<Statement>, String> {
+    let mut found = Vec::new();
+    for row in words(text) {
+        let mut verb = None;
+        let mut name = None;
+        let mut settings: Vec<Setting> = Vec::new();
+        for word in row {
+            if verb.is_none() {
+                if !VERBS.contains(&word.text.as_str()) {
+                    let hint = format!("unknown statement `{}`; use one of {}", word.text, VERBS.join(", "));
+                    return Err(at(word.line, word.column, &hint));
+                }
+                verb = Some(word);
+                continue;
+            }
+            let split = word.text.split_once('=').map(|it| (it.0.to_string(), it.1.to_string()));
+            match split {
+                Some((key, value)) => {
+                    if value.is_empty() {
+                        return Err(at(word.line, word.column, &format!("`{}=` needs a value with no space", key)));
+                    }
+                    for other in settings.iter() {
+                        if other.key == key {
+                            return Err(at(word.line, word.column, &format!("`{}` is set twice", key)));
+                        }
+                    }
+                    settings.push(Setting { key, value, line: word.line, column: word.column, used: false });
+                }
+                None => {
+                    if name.is_some() || !settings.is_empty() {
+                        let hint = format!("expected a setting such as key=value, found `{}`", word.text);
+                        return Err(at(word.line, word.column, &hint));
+                    }
+                    name = Some(word);
+                }
+            }
+        }
+        if let Some(verb) = verb {
+            found.push(Statement { verb, name, settings });
+        }
+    }
+    Ok(found)
+}
+
+fn split_unit(text: &str) -> (String, String) {
+    let bytes = text.as_bytes();
+    let mut end = 0;
+    while end < bytes.len() {
+        let it = bytes[end];
+        let digit = it.is_ascii_digit() || it == b'.' || it == b'-' || it == b'+';
+        let exponent = (it == b'e' || it == b'E')
+            && end + 1 < bytes.len()
+            && (bytes[end + 1].is_ascii_digit() || bytes[end + 1] == b'-' || bytes[end + 1] == b'+');
+        if !digit && !exponent {
+            break;
+        }
+        end += 1;
+    }
+    (text[..end].to_string(), text[end..].to_string())
+}
+
+fn scale(unit: &str, family: &str) -> Option<f64> {
+    match (family, unit) {
+        (_, "") => Some(1.0),
+        ("length", "m") | ("speed", "m/s") | ("viscosity", "Pa.s") => Some(1.0),
+        ("length", "cm") | ("speed", "cm/s") => Some(0.01),
+        ("length", "mm") | ("speed", "mm/s") => Some(0.001),
+        ("length", "um") => Some(0.000001),
+        ("speed", "km/h") => Some(1.0 / 3.6),
+        ("viscosity", "mPa.s") | ("viscosity", "cP") => Some(0.001),
+        ("angle", "deg") | ("strength", "MPa") | ("density", "kg/m3") => Some(1.0),
+        _ => None,
+    }
+}
+
+fn number(text: &str, family: &str) -> Result<f64, String> {
+    let (digits, unit) = split_unit(text);
+    let value: f64 = match digits.parse::<f64>() {
+        Ok(value) => value,
+        Err(_) => return Err(format!("`{}` is not a number", text)),
+    };
+    if !value.is_finite() {
+        return Err(format!("`{}` is out of range", text));
+    }
+    match scale(&unit, family) {
+        Some(factor) => Ok(value * factor),
+        None => Err(format!("`{}` is not a unit of {}", unit, family)),
+    }
+}
+
+impl Statement {
+    fn find(&mut self, key: &str, family: &str) -> Result<Option<f64>, String> {
+        for setting in self.settings.iter_mut() {
+            if setting.key == key {
+                setting.used = true;
+                return match number(&setting.value, family) {
+                    Ok(value) => Ok(Some(value)),
+                    Err(text) => Err(at(setting.line, setting.column, &text)),
+                };
+            }
+        }
+        Ok(None)
+    }
+
+    fn above_zero(&mut self, key: &str, family: &str) -> Result<Option<f64>, String> {
+        let found = self.find(key, family)?;
+        if let Some(value) = found {
+            if value <= 0.0 {
+                return Err(at(self.verb.line, self.verb.column, &format!("`{}` has to be above zero", key)));
+            }
+        }
+        Ok(found)
+    }
+
+    fn need(&mut self, key: &str, family: &str) -> Result<f64, String> {
+        match self.above_zero(key, family)? {
+            Some(value) => Ok(value),
+            None => {
+                let name = match &self.name {
+                    Some(word) => word.text.clone(),
+                    None => String::new(),
+                };
+                Err(at(
+                    self.verb.line,
+                    self.verb.column,
+                    &format!("`{} {}` needs `{}=`", self.verb.text, name, key),
+                ))
+            }
+        }
+    }
+
+    fn raw(&mut self, key: &str) -> Option<String> {
+        for setting in self.settings.iter_mut() {
+            if setting.key == key {
+                setting.used = true;
+                return Some(setting.value.clone());
+            }
+        }
+        None
+    }
+
+    fn points(&mut self, key: &str) -> Result<Option<Vec<Point>>, String> {
+        let text = match self.raw(key) {
+            Some(text) => text,
+            None => return Ok(None),
+        };
+        let (line, column) = (self.verb.line, self.verb.column);
+        let plain: String = text.replace("[", "").replace("]", "").replace("),(", ";").replace("(", "").replace(")", "");
+        let mut points = Vec::new();
+        for pair in plain.split(';') {
+            match pair.split_once(',') {
+                Some((x, y)) => {
+                    let x = number(x, "length").map_err(|text| at(line, column, &text))?;
+                    let y = number(y, "length").map_err(|text| at(line, column, &text))?;
+                    points.push(point(x, y));
+                }
+                None => return Err(at(line, column, &format!("`{}` needs points such as (0.1,0.2)", key))),
+            }
+        }
+        Ok(Some(points))
+    }
+
+    fn fail<T>(&self, text: &str) -> Result<T, String> {
+        let word = match &self.name {
+            Some(word) => word,
+            None => &self.verb,
+        };
+        Err(at(word.line, word.column, text))
+    }
+}
+
+fn apply(script: &mut Script, statement: &mut Statement, moving: &mut bool) -> Result<(), String> {
+    let name = match &statement.name {
+        Some(word) => word.text.clone(),
+        None => String::new(),
+    };
+    let verb = statement.verb.text.clone();
+    let named = verb == "fluid" || verb == "scene" || verb == "shape" || verb == "material";
+    if named && name.is_empty() {
+        return statement.fail(&format!("`{}` needs a name after it", verb));
+    }
+    if !named && !name.is_empty() {
+        return statement.fail(&format!("`{}` takes only settings such as key=value", verb));
+    }
+    match verb.as_str() {
+        "fluid" => fluid(script, statement, &name),
+        "flow" => {
+            script.speed = statement.need("speed", "speed")?;
+            *moving = true;
+            match statement.raw("profile") {
+                None => {}
+                Some(kind) if kind == "uniform" => script.parabolic = false,
+                Some(kind) if kind == "parabolic" => script.parabolic = true,
+                Some(kind) => {
+                    return statement.fail(&format!("`{}` is not a profile; use uniform or parabolic", kind));
+                }
+            }
+            Ok(())
+        }
+        "scene" => {
+            script.scene = match name.as_str() {
+                "tunnel" => Scene::Tunnel,
+                "channel" => Scene::Channel,
+                "cavity" => Scene::Cavity,
+                _ => return statement.fail(&format!("unknown scene `{}`; use tunnel, channel or cavity", name)),
+            };
+            script.length = statement.above_zero("length", "length")?;
+            script.height = statement.above_zero("height", "length")?;
+            script.upstream = statement.above_zero("upstream", "length")?;
+            Ok(())
+        }
+        "shape" => {
+            let body = shape(statement, &name)?;
+            script.bodies.push(body);
+            Ok(())
+        }
+        "grid" => {
+            if let Some(cells) = statement.above_zero("cells", "count")? {
+                if cells < 8.0 || cells > 1000.0 {
+                    return statement.fail("`cells` has to be between 8 and 1000");
+                }
+                script.cells = cells;
+            }
+            script.cell_size = statement.above_zero("size", "length")?;
+            if let Some(speed) = statement.above_zero("step", "count")? {
+                if speed < 0.005 || speed > 0.15 {
+                    return statement.fail("`step` has to be between 0.005 and 0.15");
+                }
+                script.lattice_speed = speed;
+            }
+            Ok(())
+        }
+        "run" => {
+            if let Some(times) = statement.above_zero("passes", "count")? {
+                script.flow_times = times;
+            }
+            Ok(())
+        }
+        _ => material(script, statement, &name),
+    }
+}
+
+fn fluid(script: &mut Script, statement: &mut Statement, name: &str) -> Result<(), String> {
+    match catalog::fluid(name) {
+        Some(known) => {
+            script.density = known.density;
+            script.viscosity = known.viscosity;
+            if let Some(density) = statement.above_zero("density", "density")? {
+                script.density = density;
+            }
+            if let Some(viscosity) = statement.above_zero("viscosity", "viscosity")? {
+                script.viscosity = viscosity;
+            }
+        }
+        None if name == "custom" => {
+            script.density = statement.need("density", "density")?;
+            script.viscosity = statement.need("viscosity", "viscosity")?;
+        }
+        None => {
+            let mut names = Vec::new();
+            for it in catalog::FLUIDS.iter() {
+                names.push(it.name);
+            }
+            return statement.fail(&format!("unknown fluid `{}`; use {} or custom", name, names.join(", ")));
+        }
+    }
+    script.fluid = name.to_string();
+    Ok(())
+}
+
+fn material(script: &mut Script, statement: &mut Statement, name: &str) -> Result<(), String> {
+    match catalog::material(name) {
+        Some(known) => {
+            script.strength = known.strength;
+            script.roughness = known.roughness * 0.001;
+            if let Some(strength) = statement.above_zero("strength", "strength")? {
+                script.strength = strength;
+            }
+        }
+        None if name == "custom" => {
+            script.strength = statement.need("strength", "strength")?;
+            script.roughness = 0.0;
+        }
+        None => {
+            let mut names = Vec::new();
+            for it in catalog::MATERIALS.iter() {
+                names.push(it.name);
+            }
+            return statement.fail(&format!("unknown material `{}`; use {} or custom", name, names.join(", ")));
+        }
+    }
+    if let Some(roughness) = statement.find("roughness", "length")? {
+        if roughness < 0.0 {
+            return statement.fail("`roughness` can't be negative");
+        }
+        script.roughness = roughness;
+    }
+    if let Some(span) = statement.above_zero("span", "length")? {
+        script.span = span;
+    }
+    script.material = name.to_string();
+    Ok(())
+}
+
+fn shape(statement: &mut Statement, name: &str) -> Result<Body, String> {
+    let mut reference = None;
+    let thinnest;
+    let outline = match name {
+        "circle" => {
+            let diameter = statement.need("diameter", "length")?;
+            reference = Some(diameter);
+            thinnest = diameter;
+            geometry::ellipse(diameter, diameter)
+        }
+        "ellipse" | "rectangle" | "triangle" | "teardrop" => {
+            let length = statement.need("length", "length")?;
+            let height = statement.need("height", "length")?;
+            thinnest = length.min(height);
+            match name {
+                "ellipse" => geometry::ellipse(length, height),
+                "rectangle" => geometry::rectangle(length, height),
+                "triangle" => geometry::triangle(length, height),
+                _ => geometry::teardrop(length, height),
+            }
+        }
+        "regular" => {
+            let sides = statement.need("sides", "count")?;
+            let diameter = statement.need("diameter", "length")?;
+            if sides < 3.0 || sides > 100.0 || sides != sides.floor() {
+                return statement.fail("`sides` has to be a whole number from 3 to 100");
+            }
+            thinnest = diameter * 0.5;
+            geometry::regular(sides as usize, diameter)
+        }
+        "plate" => {
+            let length = statement.need("length", "length")?;
+            let thickness = statement.need("thickness", "length")?;
+            reference = Some(length);
+            thinnest = thickness;
+            geometry::rectangle(length, thickness)
+        }
+        "airfoil" => {
+            let chord = statement.need("chord", "length")?;
+            let code = match statement.raw("naca") {
+                None => "0012".to_string(),
+                Some(code) => code,
+            };
+            let digits = code.len() == 4 && code.bytes().all(|it| it.is_ascii_digit());
+            let value: u32 = if digits { code.parse::<u32>().unwrap_or(0) } else { 0 };
+            if value % 100 == 0 {
+                return statement.fail("`naca` takes four digits, as in naca=2412");
+            }
+            reference = Some(chord);
+            thinnest = chord * ((value % 100) as f64) / 100.0;
+            geometry::airfoil(value, chord)
+        }
+        "polygon" => {
+            let points = match statement.points("points")? {
+                Some(points) => points,
+                None => return statement.fail("`shape polygon` needs points=[(0,0),(0.1,0),(0.05,0.1)]"),
+            };
+            if points.len() < 3 || points.len() > 2000 {
+                return statement.fail("a polygon takes from 3 to 2000 points");
+            }
+            let raw = Outline { points };
+            let bounds = raw.bounds();
+            let middle = point(-0.5 * (bounds.low.x + bounds.high.x), -0.5 * (bounds.low.y + bounds.high.y));
+            thinnest = (bounds.high.x - bounds.low.x).min(bounds.high.y - bounds.low.y);
+            if raw.section().area <= 0.0 || thinnest <= 0.0 {
+                return statement.fail("the polygon has no area");
+            }
+            raw.placed(0.0, middle)
+        }
+        _ => return statement.fail(&format!("unknown shape `{}`; use {}", name, KINDS.join(", "))),
+    };
+    let angle = statement.find("angle", "angle")?.unwrap_or(0.0);
+    let place = match statement.points("at")? {
+        None => None,
+        Some(points) => Some(points[0]),
+    };
+    Ok(Body { kind: name.to_string(), outline, angle, at: place, reference, thinnest })
+}

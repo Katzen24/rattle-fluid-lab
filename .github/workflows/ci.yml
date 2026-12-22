@@ -1,0 +1,24 @@
+name: ci
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements-dev.txt
+      - run: chmod +x bin/fluidlab
+      - run: ruff check . && ruff format --check .
+      - run: pytest -q
+      - run: bin/fluidlab validate channel
+      - run: bin/fluidlab validate cavity
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: docker compose up --build --wait
+      - run: curl --fail http://localhost:8080/api/catalog

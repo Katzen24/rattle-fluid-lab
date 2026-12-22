@@ -1,0 +1,302 @@
+use crate::geometry::Outline;
+use crate::lattice::{Edges, Lattice};
+use crate::monitor::{Monitor, Range};
+use crate::plan;
+use crate::plan::Plan;
+use crate::script::Script;
+use crate::structure;
+use crate::structure::Load;
+
+pub struct Simulation {
+    pub script: Script,
+    pub plan: Plan,
+    pub lattice: Lattice,
+    pub monitor: Monitor,
+    pub steps: u64,
+    pub settled_from: f64,
+    every: u64,
+    before: Vec<(f64, f64)>,
+    pub change: f64,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum State {
+    Developing,
+    Steady,
+    Periodic,
+}
+
+pub struct BodyResult {
+    pub kind: String,
+    pub drag_coefficient: Range,
+    pub lift_coefficient: Range,
+    pub drag: f64,
+    pub lift: f64,
+    pub load: Load,
+}
+
+pub struct Outcome {
+    pub state: State,
+    pub strouhal: Option<f64>,
+    pub frequency: Option<f64>,
+    pub bodies: Vec<BodyResult>,
+}
+
+pub struct Fields {
+    pub nx: usize,
+    pub ny: usize,
+    pub u: Vec<f64>,
+    pub v: Vec<f64>,
+    pub pressure: Vec<f64>,
+}
+
+const SETTLED: f64 = 0.00002;
+
+impl Simulation {
+    pub fn new(script: Script, threads: usize) -> Result<Simulation, String> {
+        let plan = plan::plan(&script)?;
+        let edges = Edges { scene: script.scene, parabolic: script.parabolic };
+        let lattice = Lattice::new(&plan, &edges, threads);
+        let every = ((plan.flow_steps / 50.0) as u64).max(1);
+        let settled_from = plan.ramp_steps / plan.flow_steps;
+        Ok(Simulation {
+            script,
+            plan,
+            lattice,
+            monitor: Monitor::new(),
+            steps: 0,
+            settled_from,
+            every,
+            before: Vec::new(),
+            change: 1.0,
+        })
+    }
+
+    pub fn change_to(&mut self, script: Script) -> Result<bool, String> {
+        let plan = plan::plan(&script)?;
+        let same = plan.nx == self.plan.nx && plan.ny == self.plan.ny && script.scene == self.script.scene;
+        if !same {
+            return Ok(false);
+        }
+        let now = self.flow_times();
+        let edges = Edges { scene: script.scene, parabolic: script.parabolic };
+        self.lattice.shape(&plan, &edges);
+        self.lattice.scale(plan.lattice_speed / self.plan.lattice_speed);
+        self.steps = ((now * plan.flow_steps) as u64).max(self.steps.min(plan.ramp_steps as u64));
+        self.every = ((plan.flow_steps / 50.0) as u64).max(1);
+        self.plan = plan;
+        self.script = script;
+        self.monitor = Monitor::new();
+        self.settled_from = self.flow_times() + 2.0;
+        self.before = Vec::new();
+        self.change = 1.0;
+        Ok(true)
+    }
+
+    pub fn flow_times(&self) -> f64 {
+        (self.steps as f64) / self.plan.flow_steps
+    }
+
+    pub fn seconds(&self) -> f64 {
+        (self.steps as f64) * self.plan.dt
+    }
+
+    fn inflow(&self, step: u64) -> f64 {
+        let step = step as f64;
+        if step >= self.plan.ramp_steps {
+            1.0
+        } else {
+            0.5 - 0.5 * (std::f64::consts::PI * step / self.plan.ramp_steps).cos()
+        }
+    }
+
+    pub fn advance(&mut self, count: u64) {
+        let unit = (self.plan.flow_steps as u64).max(1);
+        let ramp = self.plan.ramp_steps as u64;
+        let mut left = count;
+        while left > 0 {
+            let mut batch = left.min(self.every - self.steps % self.every).min(unit - self.steps % unit);
+            if self.steps < ramp {
+                batch = batch.min(ramp - self.steps);
+            }
+            let mut inflows = Vec::with_capacity(batch as usize);
+            for ahead in 0..batch {
+                inflows.push(self.inflow(self.steps + ahead + 1));
+            }
+            self.lattice.run(&inflows);
+            self.steps += batch;
+            left -= batch;
+            if !self.plan.outlines.is_empty() {
+                if self.steps == ramp && self.plan.reynolds > 40.0 {
+                    self.unsettle();
+                }
+                if self.steps % self.every == 0 {
+                    self.record();
+                }
+            }
+            if self.steps % unit == 0 {
+                self.compare();
+            }
+        }
+    }
+
+    fn record(&mut self) {
+        let scale = 2.0 / (self.plan.lattice_speed * self.plan.lattice_speed * self.plan.cells);
+        let mut forces = Vec::with_capacity(self.lattice.forces.len());
+        for force in self.lattice.forces.iter() {
+            forces.push((force.0 * scale, force.1 * scale));
+        }
+        let time = self.flow_times();
+        self.monitor.push(time, forces);
+    }
+
+    fn unsettle(&mut self) {
+        let bounds = self.plan.outlines[0].bounds();
+        let x = bounds.high.x / self.plan.dx + 0.5 * self.plan.cells;
+        let y = 0.5 * (bounds.low.y + bounds.high.y) / self.plan.dx;
+        self.lattice.nudge(x, y, 0.5 * self.plan.cells, 0.4 * self.plan.lattice_speed);
+    }
+
+    fn compare(&mut self) {
+        let mut largest: f64 = 0.0;
+        let mut after = Vec::with_capacity(self.lattice.nx * self.lattice.ny);
+        for y in 1..self.lattice.ny + 1 {
+            for x in 1..self.lattice.nx + 1 {
+                let (_, u, v) = self.lattice.sample(x, y);
+                after.push((u, v));
+            }
+        }
+        if self.before.len() == after.len() {
+            for index in 0..after.len() {
+                let gap = (after[index].0 - self.before[index].0).abs();
+                let rise = (after[index].1 - self.before[index].1).abs();
+                largest = largest.max(gap).max(rise);
+            }
+            self.change = largest / self.plan.lattice_speed;
+        }
+        self.before = after;
+    }
+
+    pub fn is_broken(&self) -> bool {
+        for y in (1..self.lattice.ny + 1).step_by(8) {
+            for x in (1..self.lattice.nx + 1).step_by(8) {
+                let (p, u, v) = self.lattice.sample(x, y);
+                if !(p.is_finite() && u.abs() < 0.6 && v.abs() < 0.6) {
+                    return true;
+                }
+            }
+        }
+        !self.change.is_finite() || self.lattice.forces.iter().any(|force| !(force.0 + force.1).is_finite())
+    }
+
+    pub fn state(&self) -> State {
+        let since = self.flow_times() - self.settled_from;
+        let patience = if self.plan.outlines.is_empty() || self.plan.reynolds <= 40.0 { 3.0 } else { 30.0 };
+        if since > patience && self.change < SETTLED {
+            return State::Steady;
+        }
+        if since > 10.0 && !self.plan.outlines.is_empty() {
+            if let Some(rhythm) = self.monitor.rhythm(self.settled_from) {
+                if rhythm.regular {
+                    return State::Periodic;
+                }
+            }
+        }
+        State::Developing
+    }
+
+    pub fn outcome(&self) -> Outcome {
+        let mut state = self.state();
+        let count = self.monitor.samples.len();
+        let (mut start, mut end) = (count - (count / 4).max(1).min(count), count);
+        let mut strouhal = None;
+        let mut frequency = None;
+        if state == State::Steady {
+            start = count - 1.min(count);
+        } else if let Some(rhythm) = self.monitor.rhythm(self.settled_from) {
+            start = rhythm.start;
+            end = rhythm.end;
+            if state == State::Periodic {
+                strouhal = Some(1.0 / rhythm.period);
+                frequency = Some(self.script.speed / (rhythm.period * self.plan.reference));
+            }
+        }
+        if self.flow_times() < self.settled_from {
+            state = State::Developing;
+        }
+        let mut bodies = Vec::new();
+        if count > 0 {
+            let force = 0.5 * self.script.density * self.script.speed * self.script.speed * self.plan.reference;
+            for body in 0..self.plan.outlines.len() {
+                let drag = self.monitor.range(body, false, start, end);
+                let lift = self.monitor.range(body, true, start, end);
+                let peak_lift = if lift.high.abs() > lift.low.abs() { lift.high } else { lift.low };
+                let outline: &Outline = &self.plan.smooth[body];
+                let load = structure::cantilever(
+                    outline,
+                    drag.high * force,
+                    peak_lift * force,
+                    self.script.span,
+                    self.script.strength,
+                );
+                bodies.push(BodyResult {
+                    kind: self.script.bodies[body].kind.clone(),
+                    drag_coefficient: drag,
+                    lift_coefficient: lift,
+                    drag: drag.mean * force,
+                    lift: lift.mean * force,
+                    load,
+                });
+            }
+        }
+        Outcome { state, strouhal, frequency, bodies }
+    }
+
+    pub fn fields(&self) -> Fields {
+        let (nx, ny) = (self.lattice.nx, self.lattice.ny);
+        let speed = self.script.speed / self.plan.lattice_speed;
+        let pressure = self.script.density * speed * speed;
+        let mut fields = Fields {
+            nx,
+            ny,
+            u: Vec::with_capacity(nx * ny),
+            v: Vec::with_capacity(nx * ny),
+            pressure: Vec::with_capacity(nx * ny),
+        };
+        for y in 1..ny + 1 {
+            for x in 1..nx + 1 {
+                if self.lattice.body_of[y * (nx + 2) + x] == 0 {
+                    let (p, u, v) = self.lattice.sample(x, y);
+                    fields.u.push(u * speed);
+                    fields.v.push(v * speed);
+                    fields.pressure.push(p * pressure);
+                } else {
+                    fields.u.push(0.0);
+                    fields.v.push(0.0);
+                    fields.pressure.push(0.0);
+                }
+            }
+        }
+        fields
+    }
+
+    pub fn run(&mut self, report: bool) -> Result<(), String> {
+        let unit = (self.plan.flow_steps as u64).max(1);
+        let limit = self.settled_from + self.script.flow_times;
+        let mut told = 0.0;
+        while self.flow_times() < limit {
+            self.advance(unit);
+            if self.is_broken() {
+                return Err("the calculation became unstable; use more `cells` or a lower speed".to_string());
+            }
+            if report && self.flow_times() >= told + 5.0 {
+                told = self.flow_times();
+                eprintln!("  flow time {:.0} of at most {:.0}, change {:.2e}", told, limit, self.change);
+            }
+            if self.state() != State::Developing {
+                break;
+            }
+        }
+        Ok(())
+    }
+}

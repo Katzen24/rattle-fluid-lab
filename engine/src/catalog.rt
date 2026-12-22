@@ -1,0 +1,52 @@
+pub struct Fluid {
+    pub name: &'static str,
+    pub density: f64,
+    pub viscosity: f64,
+    pub note: &'static str,
+}
+
+pub struct Material {
+    pub name: &'static str,
+    pub strength: f64,
+    pub roughness: f64,
+    pub note: &'static str,
+}
+
+pub const FLUIDS: [Fluid; 8] = [
+    Fluid { name: "water", density: 998.2, viscosity: 0.001002, note: "fresh water at 20 C" },
+    Fluid { name: "seawater", density: 1024.8, viscosity: 0.00108, note: "35 g/kg salinity at 20 C" },
+    Fluid { name: "air", density: 1.204, viscosity: 0.0000182, note: "dry air at 20 C and 1 atm" },
+    Fluid { name: "oil", density: 880.0, viscosity: 0.1, note: "light machine oil, typical value at 20 C" },
+    Fluid { name: "motor-oil", density: 888.0, viscosity: 0.29, note: "SAE 30, typical value at 20 C" },
+    Fluid { name: "glycerin", density: 1261.0, viscosity: 1.41, note: "pure glycerol at 20 C" },
+    Fluid { name: "honey", density: 1420.0, viscosity: 10.0, note: "varies from 2 to 20 Pa s with water content" },
+    Fluid { name: "mercury", density: 13546.0, viscosity: 0.00155, note: "liquid mercury at 20 C" },
+];
+
+pub const MATERIALS: [Material; 7] = [
+    Material { name: "steel", strength: 250.0, roughness: 0.045, note: "yield strength of A36 structural steel" },
+    Material { name: "aluminium", strength: 276.0, roughness: 0.0015, note: "yield strength of 6061-T6" },
+    Material { name: "titanium", strength: 880.0, roughness: 0.002, note: "yield strength of Ti-6Al-4V" },
+    Material { name: "abs", strength: 40.0, roughness: 0.02, note: "tensile strength, typical ABS plastic" },
+    Material { name: "wood", strength: 40.0, roughness: 0.5, note: "bending strength along the grain, typical softwood" },
+    Material { name: "glass", strength: 30.0, roughness: 0.0015, note: "typical design strength of annealed glass" },
+    Material { name: "concrete", strength: 3.0, roughness: 1.0, note: "tensile strength, unreinforced" },
+];
+
+pub fn fluid(name: &str) -> Option<&'static Fluid> {
+    for index in 0..FLUIDS.len() {
+        if FLUIDS[index].name == name {
+            return Some(&FLUIDS[index]);
+        }
+    }
+    None
+}
+
+pub fn material(name: &str) -> Option<&'static Material> {
+    for index in 0..MATERIALS.len() {
+        if MATERIALS[index].name == name {
+            return Some(&MATERIALS[index]);
+        }
+    }
+    None
+}

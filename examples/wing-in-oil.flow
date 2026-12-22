@@ -1,0 +1,5 @@
+fluid oil
+flow speed=0.2
+shape airfoil naca=2412 chord=10cm angle=10
+material aluminium span=0.5
+grid cells=40

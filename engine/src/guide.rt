@@ -1,0 +1,63 @@
+pub const HELP: &str = "fluidlab: a 2D laminar flow engine driven by short scripts
+
+  fluidlab run FILE [options]       solve a script and print the forces as JSON
+  fluidlab check FILE               validate a script and show the plan, without solving it
+  fluidlab converge FILE            solve on three grids and estimate the numerical error
+  fluidlab validate [CASE]          compare the engine with published results
+  fluidlab stream                   read scripts from standard input and write frames, for the web page
+  fluidlab catalog                  list fluids and materials as JSON
+  fluidlab spec                     print the script language
+
+options for run
+  --image FILE.png    save a picture        --view speed|vorticity|pressure
+  --gif FILE.gif      save an animation     --width PIXELS
+  --history FILE.csv  save drag and lift against time
+  --field FILE.csv    save the final velocity and pressure of every cell
+  --quiet             print no progress     --threads COUNT
+
+FILE can be - for standard input. In place of FILE, -e 'fluid water; flow speed=0.01; ...' takes the script itself.
+";
+
+pub const SPEC: &str = "FLUIDLAB SCRIPT
+
+One statement per line, or separated by `;`. `#` starts a comment. Settings are key=value with no spaces
+around `=`. Plain numbers are SI. Units: mm cm m um, m/s cm/s mm/s km/h, Pa.s mPa.s cP, kg/m3, MPa, deg.
+The flow goes from left to right. The origin is the lower left corner of the scene.
+
+fluid NAME [density= viscosity=]
+    water seawater air oil motor-oil glycerin honey mercury, or custom (needs both settings)
+flow speed= [profile=uniform|parabolic]
+    mean speed at the inlet, or the speed of the lid in a cavity
+scene tunnel [length= height= upstream=]      frictionless side walls; sized from the shape by default
+scene channel height= [length= upstream=]     no-slip walls; takes a shape or none
+scene cavity height= [length=]                closed box with a moving lid; takes no shape
+shape circle diameter=
+shape ellipse|rectangle|triangle|teardrop length= height=
+shape regular sides= diameter=
+shape plate length= thickness=
+shape airfoil chord= [naca=2412]
+shape polygon points=[(0,0),(0.1,0),(0.05,0.08)]
+    every shape takes angle= (degrees, nose up) and at=(x,y) for its centre; repeat `shape` for several bodies
+material NAME [strength= roughness= span=]
+    steel aluminium titanium abs wood glass concrete, or custom (needs strength=, in MPa)
+    roughness= is the peak-to-valley height of the surface; span= is the length of the part, held at one end
+grid [cells=32 | size=] [step=0.08]
+    cells across the reference length: more is more accurate, and time grows with its cube
+    size sets the length of a cell instead, as in size=1mm
+    step is the flow speed in cells per time step: less is more accurate, and time grows as it falls
+run [passes=120]
+    the longest run, in times that the flow needs to cross the reference length
+
+REFERENCE LENGTH  diameter of a circle, length of a plate, chord of an airfoil, frontal height of the rest,
+                  height of a channel or cavity without a shape
+RANGE             Reynolds number up to 10000 and up to 20 per cell; anything else is refused with a hint
+RESULT            state is steady, periodic or developing. Do not quote forces while it is developing:
+                  raise passes=. Forces are per metre of depth.
+
+EXAMPLE  a wing tilted 10 degrees in oil at 20 cm/s
+fluid oil
+flow speed=0.2
+shape airfoil naca=2412 chord=10cm angle=10
+material aluminium span=0.5
+grid cells=40
+";

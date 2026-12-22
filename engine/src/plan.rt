@@ -1,0 +1,202 @@
+use crate::geometry::{Outline, point};
+use crate::script::{Scene, Script};
+
+#[derive(Clone)]
+pub struct Plan {
+    pub nx: usize,
+    pub ny: usize,
+    pub dx: f64,
+    pub dt: f64,
+    pub lattice_speed: f64,
+    pub lattice_viscosity: f64,
+    pub reynolds: f64,
+    pub reference: f64,
+    pub cells: f64,
+    pub smooth: Vec<Outline>,
+    pub outlines: Vec<Outline>,
+    pub blockage: f64,
+    pub flow_steps: f64,
+    pub ramp_steps: f64,
+    pub warnings: Vec<String>,
+}
+
+const LARGEST_REYNOLDS: f64 = 10000.0;
+const LARGEST_CELL_REYNOLDS: f64 = 20.0;
+const LARGEST_GRID: f64 = 6000000.0;
+
+pub fn plan(script: &Script) -> Result<Plan, String> {
+    let mut warnings = Vec::new();
+    let mut turned = Vec::new();
+    let mut thinnest = 1e300;
+    let mut wide: f64 = 0.0;
+    let mut tall: f64 = 0.0;
+    for body in script.bodies.iter() {
+        let outline = body.outline.placed(body.angle, point(0.0, 0.0));
+        let bounds = outline.bounds();
+        wide = wide.max(bounds.high.x - bounds.low.x);
+        tall = tall.max(bounds.high.y - bounds.low.y);
+        if body.thinnest < thinnest {
+            thinnest = body.thinnest;
+        }
+        turned.push(outline);
+    }
+
+    let reference = if script.bodies.is_empty() {
+        script.height.unwrap_or(1.0)
+    } else {
+        match script.bodies[0].reference {
+            Some(length) => length,
+            None => {
+                let bounds = turned[0].bounds();
+                bounds.high.y - bounds.low.y
+            }
+        }
+    };
+    let larger = tall.max(0.5 * wide);
+    let height = match script.height {
+        Some(height) => height,
+        None => 10.0 * larger,
+    };
+    let upstream = match script.upstream {
+        Some(upstream) => upstream,
+        None => 5.0 * larger + 0.5 * wide,
+    };
+    let length = match script.length {
+        Some(length) => length,
+        None if script.scene == Scene::Cavity => height,
+        None if script.bodies.is_empty() => 10.0 * height,
+        None => upstream + 0.5 * wide + 14.0 * larger,
+    };
+
+    let wanted = match script.cell_size {
+        Some(size) => size,
+        None => reference / script.cells,
+    };
+    let ny = (height / wanted).round().max(8.0);
+    let dx = height / ny;
+    let nx = (length / dx).round().max(8.0);
+    let cells = reference / dx;
+    if nx * ny > LARGEST_GRID {
+        return Err(format!(
+            "the grid would have {:.1} million cells, and the limit is 6; use fewer `cells` or a smaller scene",
+            nx * ny / 1000000.0
+        ));
+    }
+
+    let reynolds = script.density * script.speed * reference / script.viscosity;
+    if !script.bodies.is_empty() && cells < 6.0 {
+        return Err("the shape needs at least 6 cells across; use a finer `grid`".to_string());
+    }
+    if reynolds > LARGEST_REYNOLDS {
+        return Err(format!(
+            "Reynolds number {:.0} is outside this engine's range (up to {:.0}): the flow would be turbulent and the \
+             forces wrong. A speed of {:.3e} m/s or less fits this shape, fluid and grid",
+            reynolds,
+            LARGEST_REYNOLDS,
+            script.speed * LARGEST_REYNOLDS.min(LARGEST_CELL_REYNOLDS * cells) / reynolds
+        ));
+    }
+    if reynolds / cells > LARGEST_CELL_REYNOLDS {
+        return Err(format!(
+            "Reynolds number {:.0} needs a finer grid: use `grid cells={:.0}` or more, or a speed of {:.3e} m/s or less",
+            reynolds,
+            (reynolds / LARGEST_CELL_REYNOLDS).ceil() + 1.0,
+            script.speed * LARGEST_CELL_REYNOLDS * cells / reynolds
+        ));
+    }
+    if reynolds / cells > 8.0 {
+        warnings.push(format!(
+            "the grid is coarse for this Reynolds number; `grid cells={:.0}` would resolve the boundary layer better",
+            (reynolds / 8.0).ceil()
+        ));
+    }
+    if !script.bodies.is_empty() && reynolds > 190.0 {
+        warnings.push(
+            "above a Reynolds number of about 190 a real wake becomes three-dimensional, so a 2D result \
+             overstates drag and lift swings"
+                .to_string(),
+        );
+    }
+    if script.scene != Scene::Cavity && script.bodies.is_empty() && reynolds > 2000.0 {
+        warnings.push("a real channel this fast may be turbulent; the result is the laminar solution".to_string());
+    }
+
+    let mut lattice_speed = script.lattice_speed;
+    let mut lattice_viscosity = lattice_speed * cells / reynolds;
+    if lattice_viscosity > 0.5 {
+        lattice_viscosity = 0.5;
+        lattice_speed = lattice_viscosity * reynolds / cells;
+    }
+
+    let mut outlines = Vec::new();
+    let mut smooth = Vec::new();
+    for index in 0..script.bodies.len() {
+        let body = &script.bodies[index];
+        let place = match body.at {
+            Some(place) => place,
+            None => point(upstream, 0.5 * height),
+        };
+        let outline = turned[index].placed(0.0, place);
+        let bounds = outline.bounds();
+        let edge = 3.0 * dx;
+        if bounds.low.x < edge || bounds.high.x > length - edge {
+            return Err(format!("`shape {}` leaves the scene, which is {:.4} m long", body.kind, length));
+        }
+        if bounds.low.y < 0.0 || bounds.high.y > height {
+            return Err(format!("`shape {}` leaves the scene, which is {:.4} m high", body.kind, height));
+        }
+        let mut rough = outline.clone();
+        if script.roughness > 0.0 {
+            if script.roughness > 0.25 * body.thinnest {
+                return Err("the roughness is more than a quarter of the shape's thickness".to_string());
+            }
+            if script.roughness > 0.002 * dx {
+                rough = outline.roughened(script.roughness, (6.0 * script.roughness).max(3.0 * dx));
+            }
+        }
+        smooth.push(outline);
+        outlines.push(rough);
+    }
+    if !script.bodies.is_empty() {
+        if thinnest < 1.5 * dx {
+            return Err(format!(
+                "the shape is only {:.1} cells thick at its thinnest; use `grid cells={:.0}` or more",
+                thinnest / dx,
+                (4.0 * cells * dx / thinnest).ceil()
+            ));
+        }
+        if thinnest < 4.0 * dx {
+            warnings.push(format!("the shape is only {:.1} cells thick; a finer grid is advised", thinnest / dx));
+        }
+        if script.roughness > 0.0 && script.roughness < 0.1 * dx {
+            warnings.push(format!(
+                "the surface roughness is {:.4} of a cell, so its effect on this result is negligible",
+                script.roughness / dx
+            ));
+        }
+    }
+    let blockage = tall / height;
+    if script.scene == Scene::Tunnel && blockage > 0.2 {
+        warnings.push(format!("the shape blocks {:.0} % of the tunnel, which raises its drag", 100.0 * blockage));
+    }
+
+    let flow_steps = cells / lattice_speed;
+    let ramp_steps = if script.scene == Scene::Cavity { 0.0 } else { (2.0 * flow_steps).max(4.0 * nx) };
+    Ok(Plan {
+        nx: nx as usize,
+        ny: ny as usize,
+        dx,
+        dt: lattice_speed / script.speed * dx,
+        lattice_speed,
+        lattice_viscosity,
+        reynolds,
+        reference,
+        cells,
+        smooth,
+        outlines,
+        blockage,
+        flow_steps,
+        ramp_steps,
+        warnings,
+    })
+}

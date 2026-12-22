@@ -1,0 +1,33 @@
+use crate::geometry::Outline;
+
+pub struct Load {
+    pub stress: f64,
+    pub safety: f64,
+    pub verdict: &'static str,
+}
+
+pub fn cantilever(outline: &Outline, drag: f64, lift: f64, span: f64, strength: f64) -> Load {
+    let section = outline.section();
+    let moment_x = 0.5 * drag * span * span;
+    let moment_y = 0.5 * lift * span * span;
+    let (ixx, iyy, ixy) = (section.inertia_x, section.inertia_y, section.inertia_xy);
+    let base = ixx * iyy - ixy * ixy;
+    let mut worst: f64 = 0.0;
+    if base > 0.0 {
+        for it in outline.points.iter() {
+            let (x, y) = (it.x - section.centre.x, it.y - section.centre.y);
+            let stress = ((moment_x * ixx - moment_y * ixy) * x + (moment_y * iyy - moment_x * ixy) * y) / base;
+            worst = worst.max(stress.abs());
+        }
+    }
+    let stress = worst / 1000000.0;
+    let safety = if stress > 1e-12 { strength / stress } else { 1e12 };
+    let verdict = if safety >= 2.0 {
+        "holds"
+    } else if safety >= 1.0 {
+        "marginal"
+    } else {
+        "fails"
+    };
+    Load { stress, safety, verdict }
+}

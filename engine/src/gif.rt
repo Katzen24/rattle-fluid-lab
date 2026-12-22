@@ -1,0 +1,97 @@
+use crate::picture::Picture;
+
+pub struct Gif {
+    pub bytes: Vec<u8>,
+}
+
+fn small(out: &mut Vec<u8>, value: usize) {
+    out.push((value & 255) as u8);
+    out.push(((value >> 8) & 255) as u8);
+}
+
+impl Gif {
+    pub fn new(first: &Picture) -> Gif {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"GIF89a");
+        small(&mut bytes, first.width);
+        small(&mut bytes, first.height);
+        bytes.extend_from_slice(&[0xf7, 0, 0]);
+        for colour in first.palette.iter() {
+            bytes.push(colour.0);
+            bytes.push(colour.1);
+            bytes.push(colour.2);
+        }
+        bytes.extend_from_slice(&[0x21, 0xff, 11]);
+        bytes.extend_from_slice(b"NETSCAPE2.0");
+        bytes.extend_from_slice(&[3, 1, 0, 0, 0]);
+        Gif { bytes }
+    }
+
+    pub fn add(&mut self, picture: &Picture, hundredths: usize) {
+        self.bytes.extend_from_slice(&[0x21, 0xf9, 4, 0]);
+        small(&mut self.bytes, hundredths);
+        self.bytes.extend_from_slice(&[0, 0, 0x2c, 0, 0, 0, 0]);
+        small(&mut self.bytes, picture.width);
+        small(&mut self.bytes, picture.height);
+        self.bytes.push(0);
+        self.bytes.push(8);
+        let data = compress(&picture.pixels);
+        for part in data.chunks(255) {
+            self.bytes.push(part.len() as u8);
+            self.bytes.extend_from_slice(part);
+        }
+        self.bytes.push(0);
+    }
+
+    pub fn finish(mut self) -> Vec<u8> {
+        self.bytes.push(0x3b);
+        self.bytes
+    }
+}
+
+fn compress(pixels: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let (mut hold, mut held) = (0u32, 0u32);
+    let mut table = vec![0u16; 4096 * 256];
+    let mut width = 9;
+    let mut next = 258usize;
+    let mut emit = |code: usize, width: u32| {
+        hold |= (code as u32) << held;
+        held += width;
+        while held >= 8 {
+            out.push((hold & 255) as u8);
+            hold >>= 8;
+            held -= 8;
+        }
+    };
+    emit(256, width);
+    let mut prefix = pixels[0] as usize;
+    for index in 1..pixels.len() {
+        let letter = pixels[index] as usize;
+        let known = table[prefix * 256 + letter] as usize;
+        if known != 0 {
+            prefix = known;
+            continue;
+        }
+        emit(prefix, width);
+        if next < 4096 {
+            table[prefix * 256 + letter] = next as u16;
+            if next == (1 << width) && width < 12 {
+                width += 1;
+            }
+            next += 1;
+        } else {
+            emit(256, width);
+            for it in table.iter_mut() {
+                *it = 0;
+            }
+            width = 9;
+            next = 258;
+        }
+        prefix = letter;
+    }
+    emit(prefix, width);
+    emit(257, width);
+    emit(0, 7);
+    out
+}

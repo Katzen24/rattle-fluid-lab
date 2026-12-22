@@ -1,0 +1,6 @@
+fluid water
+flow speed=7.5mm/s
+shape circle diameter=2cm
+material steel
+grid cells=32
+run passes=150

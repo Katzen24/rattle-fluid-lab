@@ -1,0 +1,4 @@
+* text=auto eol=lf
+bin/fluidlab binary
+*.png binary
+*.gif binary

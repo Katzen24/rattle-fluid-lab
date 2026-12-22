@@ -1,0 +1,619 @@
+use crate::geometry::point;
+use crate::plan::Plan;
+use crate::script::Scene;
+use std::sync::{Barrier, Mutex};
+use std::thread;
+
+pub const DIRECTIONS: usize = 9;
+const CX: [i64; 9] = [0, 1, 0, -1, 0, 1, -1, -1, 1];
+const CY: [i64; 9] = [0, 0, 1, 0, -1, 1, 1, -1, -1];
+const OPPOSITE: [usize; 9] = [0, 3, 4, 1, 2, 7, 8, 5, 6];
+const FLIPPED: [usize; 9] = [0, 1, 4, 3, 2, 8, 7, 6, 5];
+const WEIGHT: [f64; 9] = [
+    0.4444444444444444,
+    0.1111111111111111,
+    0.1111111111111111,
+    0.1111111111111111,
+    0.1111111111111111,
+    0.027777777777777776,
+    0.027777777777777776,
+    0.027777777777777776,
+    0.027777777777777776,
+];
+const MAGIC: f64 = 0.1875;
+const SLOWEST_ODD_RATE: f64 = 1.0;
+
+const UPWARD: [usize; 3] = [2, 5, 6];
+const DOWNWARD: [usize; 3] = [4, 7, 8];
+
+struct Link {
+    slot: usize,
+    first: usize,
+    second: usize,
+    first_part: f64,
+    second_part: f64,
+    source: f64,
+}
+
+struct BodyLink {
+    link: Link,
+    body: usize,
+    cx: f64,
+    cy: f64,
+}
+
+struct Outlet {
+    slot: usize,
+    first: usize,
+    direction: usize,
+    cell: usize,
+}
+
+struct Span {
+    row: usize,
+    from: usize,
+    to: usize,
+}
+
+#[derive(Clone, Copy)]
+struct Rates {
+    even: f64,
+    odd: f64,
+    bulk: f64,
+}
+
+struct Band {
+    first: usize,
+    rows: usize,
+    stride: usize,
+    now: Vec<f64>,
+    next: Vec<f64>,
+    spans: Vec<Span>,
+    links: Vec<Link>,
+    body_links: Vec<BodyLink>,
+    outlets: Vec<Outlet>,
+    forces: Vec<(f64, f64)>,
+    leaving: f64,
+    surplus: f64,
+}
+
+struct Mail {
+    upward: [Mutex<Vec<f64>>; 2],
+    downward: [Mutex<Vec<f64>>; 2],
+    leaving: [Mutex<f64>; 2],
+}
+
+pub struct Lattice {
+    pub nx: usize,
+    pub ny: usize,
+    stride: usize,
+    pub body_of: Vec<u8>,
+    bands: Vec<Band>,
+    band_rows: usize,
+    rates: Rates,
+    inlet_speed: f64,
+    pub forces: Vec<(f64, f64)>,
+}
+
+pub struct Edges {
+    pub scene: Scene,
+    pub parabolic: bool,
+}
+
+fn rates(viscosity: f64) -> Rates {
+    let time = 3.0 * viscosity;
+    let even = 1.0 / (time + 0.5);
+    let odd = (1.0 / (MAGIC / time + 0.5)).max(SLOWEST_ODD_RATE);
+    Rates { even, odd, bulk: even - even.min(1.0) }
+}
+
+impl Lattice {
+    pub fn new(plan: &Plan, edges: &Edges, threads: usize) -> Lattice {
+        let stride = plan.nx + 2;
+        let workers = threads.max(1).min(plan.nx * plan.ny / 4000 + 1).min(plan.ny / 4).max(1);
+        let band_rows = (plan.ny + workers - 1) / workers;
+        let mut bands = Vec::new();
+        let mut first = 1;
+        while first <= plan.ny {
+            let rows = band_rows.min(plan.ny + 1 - first);
+            let size = stride * (rows + 2) * DIRECTIONS;
+            bands.push(Band {
+                first,
+                rows,
+                stride,
+                now: vec![0.0; size],
+                next: vec![0.0; size],
+                spans: Vec::new(),
+                links: Vec::new(),
+                body_links: Vec::new(),
+                outlets: Vec::new(),
+                forces: Vec::new(),
+                leaving: 0.0,
+                surplus: 0.0,
+            });
+            first += rows;
+        }
+        let mut lattice = Lattice {
+            nx: plan.nx,
+            ny: plan.ny,
+            stride,
+            body_of: vec![0; stride * (plan.ny + 2)],
+            bands,
+            band_rows,
+            rates: rates(plan.lattice_viscosity),
+            inlet_speed: plan.lattice_speed,
+            forces: Vec::new(),
+        };
+        lattice.shape(plan, edges);
+        lattice
+    }
+
+    pub fn shape(&mut self, plan: &Plan, edges: &Edges) {
+        self.rates = rates(plan.lattice_viscosity);
+        self.inlet_speed = plan.lattice_speed;
+        let before = self.body_of.clone();
+        for it in self.body_of.iter_mut() {
+            *it = 0;
+        }
+        for (index, outline) in plan.outlines.iter().enumerate() {
+            for y in 1..self.ny + 1 {
+                let cuts = outline.crossings(((y as f64) - 0.5) * plan.dx);
+                let mut pair = 0;
+                while pair + 1 < cuts.len() {
+                    let from = (cuts[pair] / plan.dx + 0.5).ceil().max(1.0) as usize;
+                    let to = (cuts[pair + 1] / plan.dx + 0.5).floor().max(0.0).min(self.nx as f64) as usize;
+                    for x in from..to + 1 {
+                        self.body_of[y * self.stride + x] = (index + 1) as u8;
+                    }
+                    pair += 2;
+                }
+            }
+        }
+        self.forces = vec![(0.0, 0.0); plan.outlines.len()];
+        let map = Map { nx: self.nx, ny: self.ny, stride: self.stride, body_of: &self.body_of };
+        for band in self.bands.iter_mut() {
+            band.clear(&map, &before);
+            band.find_spans(&map);
+            band.find_links(&map, plan, edges);
+            band.forces = self.forces.clone();
+        }
+    }
+
+    pub fn scale(&mut self, ratio: f64) {
+        for band in self.bands.iter_mut() {
+            for value in band.now.iter_mut() {
+                *value *= ratio;
+            }
+        }
+    }
+
+    pub fn nudge(&mut self, x: f64, y: f64, radius: f64, speed: f64) {
+        for band in self.bands.iter_mut() {
+            band.nudge(x, y, radius, speed);
+        }
+    }
+
+    pub fn sample(&self, x: usize, y: usize) -> (f64, f64, f64) {
+        let band = &self.bands[(y - 1) / self.band_rows];
+        let (density, u, v) = band.moments((y - band.first + 1) * DIRECTIONS * self.stride + x);
+        (density / 3.0, u, v)
+    }
+
+    pub fn run(&mut self, inflows: &[f64]) {
+        let rates = self.rates;
+        let speed = self.inlet_speed;
+        let rows = self.ny as f64;
+        let count = self.bands.len();
+        for index in 1..count {
+            let (low, high) = self.bands.split_at_mut(index);
+            let (below, above) = (&mut low[index - 1], &mut high[0]);
+            let upward = below.border(below.rows, &UPWARD);
+            above.receive(0, &UPWARD, &upward);
+            let downward = above.border(1, &DOWNWARD);
+            let top = below.rows + 1;
+            below.receive(top, &DOWNWARD, &downward);
+        }
+        if count == 1 {
+            for inflow in inflows {
+                let band = &mut self.bands[0];
+                band.step(*inflow, rates);
+                band.surplus = band.leaving / rows - speed * inflow;
+            }
+        } else {
+            let mut mail = Vec::with_capacity(count);
+            for _ in 0..count {
+                mail.push(Mail {
+                    upward: [Mutex::new(Vec::new()), Mutex::new(Vec::new())],
+                    downward: [Mutex::new(Vec::new()), Mutex::new(Vec::new())],
+                    leaving: [Mutex::new(0.0), Mutex::new(0.0)],
+                });
+            }
+            let barrier = Barrier::new(count);
+            let (mail, barrier) = (&mail, &barrier);
+            thread::scope(|scope| {
+                for (index, band) in self.bands.iter_mut().enumerate() {
+                    scope.spawn(move || {
+                        for (turn, inflow) in inflows.iter().enumerate() {
+                            band.step(*inflow, rates);
+                            band.trade(mail, index, turn % 2, barrier);
+                            band.surplus = shared(mail, turn % 2) / rows - speed * inflow;
+                        }
+                    });
+                }
+            });
+        }
+        for body in 0..self.forces.len() {
+            let mut total = (0.0, 0.0);
+            for band in self.bands.iter() {
+                total.0 += band.forces[body].0;
+                total.1 += band.forces[body].1;
+            }
+            self.forces[body] = total;
+        }
+    }
+}
+
+struct Map<'a> {
+    nx: usize,
+    ny: usize,
+    stride: usize,
+    body_of: &'a [u8],
+}
+
+impl<'a> Map<'a> {
+    fn body(&self, x: usize, y: usize) -> u8 {
+        self.body_of[y * self.stride + x]
+    }
+
+    fn is_fluid(&self, x: i64, y: i64) -> bool {
+        x >= 1
+            && y >= 1
+            && x <= self.nx as i64
+            && y <= self.ny as i64
+            && self.body_of[(y as usize) * self.stride + (x as usize)] == 0
+    }
+}
+
+impl Band {
+    fn slot(&self, direction: usize, x: usize, y: usize) -> usize {
+        ((y + 1 - self.first) * DIRECTIONS + direction) * self.stride + x
+    }
+
+    fn clear(&mut self, map: &Map, before: &[u8]) {
+        for y in self.first..self.first + self.rows {
+            for x in 1..map.nx + 1 {
+                if before[y * self.stride + x] != 0 || map.body(x, y) != 0 {
+                    for direction in 0..DIRECTIONS {
+                        let slot = self.slot(direction, x, y);
+                        self.now[slot] = 0.0;
+                        self.next[slot] = 0.0;
+                    }
+                }
+            }
+        }
+    }
+
+    fn find_spans(&mut self, map: &Map) {
+        self.spans = Vec::new();
+        for y in self.first..self.first + self.rows {
+            let mut x = 1;
+            while x <= map.nx {
+                while x <= map.nx && map.body(x, y) != 0 {
+                    x += 1;
+                }
+                let from = x;
+                while x <= map.nx && map.body(x, y) == 0 {
+                    x += 1;
+                }
+                if x > from {
+                    self.spans.push(Span { row: y + 1 - self.first, from, to: x });
+                }
+            }
+        }
+    }
+
+    fn find_links(&mut self, map: &Map, plan: &Plan, edges: &Edges) {
+        self.links = Vec::new();
+        self.body_links = Vec::new();
+        self.outlets = Vec::new();
+        for y in self.first..self.first + self.rows {
+            for x in 1..map.nx + 1 {
+                if map.body(x, y) != 0 {
+                    continue;
+                }
+                for direction in 1..DIRECTIONS {
+                    let from_x = (x as i64) - CX[direction];
+                    let from_y = (y as i64) - CY[direction];
+                    if !map.is_fluid(from_x, from_y) {
+                        self.connect(map, plan, edges, direction, x, y, from_x as usize, from_y as usize);
+                    }
+                }
+            }
+        }
+    }
+
+    fn connect(
+        &mut self,
+        map: &Map,
+        plan: &Plan,
+        edges: &Edges,
+        direction: usize,
+        x: usize,
+        y: usize,
+        from_x: usize,
+        from_y: usize,
+    ) {
+        let slot = self.slot(direction, from_x, from_y);
+        let back = OPPOSITE[direction];
+        let first = self.slot(back, x, y);
+        let mut link = Link { slot, first, second: first, first_part: 1.0, second_part: 0.0, source: 0.0 };
+        let inside = from_x >= 1 && from_x <= map.nx && from_y >= 1 && from_y <= map.ny;
+        if inside {
+            let body = (map.body(from_x, from_y) - 1) as usize;
+            let here = point(((x as f64) - 0.5) * plan.dx, ((y as f64) - 0.5) * plan.dx);
+            let there = point(((from_x as f64) - 0.5) * plan.dx, ((from_y as f64) - 0.5) * plan.dx);
+            let cut = plan.outlines[body].first_cut(here, there).unwrap_or(0.5).max(0.001);
+            if cut >= 0.5 {
+                link.second = self.slot(direction, x, y);
+                link.first_part = 0.5 / cut;
+                link.second_part = 1.0 - 0.5 / cut;
+            } else if map.is_fluid((x as i64) + CX[direction], (y as i64) + CY[direction]) {
+                let far_x = ((x as i64) + CX[direction]) as usize;
+                let far_y = ((y as i64) + CY[direction]) as usize;
+                link.second = self.slot(back, far_x, far_y);
+                link.first_part = 2.0 * cut;
+                link.second_part = 1.0 - 2.0 * cut;
+            }
+            self.body_links.push(BodyLink { link, body, cx: CX[back] as f64, cy: CY[back] as f64 });
+            return;
+        }
+        if edges.scene == Scene::Cavity {
+            if from_y == map.ny + 1 {
+                link.source = 6.0 * WEIGHT[direction] * (CX[direction] as f64) * plan.lattice_speed;
+            }
+            self.links.push(link);
+            return;
+        }
+        let side = from_y == 0 || from_y == map.ny + 1;
+        if edges.scene == Scene::Channel && side && from_x != 0 {
+            self.links.push(link);
+        } else if from_x == 0 {
+            let place = ((y as f64) - 0.5 - 0.5 * (CY[direction] as f64)) / (map.ny as f64);
+            let share = if edges.parabolic { 6.0 * place * (1.0 - place) } else { 1.0 };
+            link.source = 6.0 * WEIGHT[direction] * (CX[direction] as f64) * plan.lattice_speed * share;
+            self.links.push(link);
+        } else if from_x == map.nx + 1 {
+            let cell = self.slot(0, x, y);
+            self.outlets.push(Outlet { slot, first, direction, cell });
+        } else {
+            let row = if from_y == 0 { 1 } else { map.ny };
+            if map.is_fluid(from_x as i64, row as i64) {
+                link.first = self.slot(FLIPPED[direction], from_x, row);
+                link.second = link.first;
+            }
+            self.links.push(link);
+        }
+    }
+
+    fn nudge(&mut self, x: f64, y: f64, radius: f64, speed: f64) {
+        for index in 0..self.spans.len() {
+            let row = self.spans[index].row;
+            let gap_y = ((row + self.first - 1) as f64) - y;
+            for column in self.spans[index].from..self.spans[index].to {
+                let gap_x = (column as f64) - x;
+                let share = (-(gap_x * gap_x + gap_y * gap_y) / (radius * radius)).exp();
+                if share > 0.0001 {
+                    let (u, v) = (-gap_y / radius * speed * share, gap_x / radius * speed * share);
+                    for direction in 1..DIRECTIONS {
+                        let slot = (row * DIRECTIONS + direction) * self.stride + column;
+                        let along = (CX[direction] as f64) * u + (CY[direction] as f64) * v;
+                        self.now[slot] += 3.0 * WEIGHT[direction] * along;
+                    }
+                }
+            }
+        }
+    }
+
+    fn moments(&self, cell: usize) -> (f64, f64, f64) {
+        let mut f = [0.0; DIRECTIONS];
+        for direction in 0..DIRECTIONS {
+            f[direction] = self.now[cell + direction * self.stride];
+        }
+        let density = f[0] + f[1] + f[2] + f[3] + f[4] + f[5] + f[6] + f[7] + f[8];
+        let u = f[1] - f[3] + f[5] - f[6] - f[7] + f[8];
+        let v = f[2] - f[4] + f[5] + f[6] - f[7] - f[8];
+        (density, u, v)
+    }
+
+    fn border(&self, row: usize, directions: &[usize; 3]) -> Vec<f64> {
+        let mut out = Vec::with_capacity(3 * self.stride);
+        for direction in directions {
+            let from = (row * DIRECTIONS + *direction) * self.stride;
+            out.extend_from_slice(&self.now[from..from + self.stride]);
+        }
+        out
+    }
+
+    fn receive(&mut self, row: usize, directions: &[usize; 3], letter: &[f64]) {
+        for index in 0..3 {
+            let from = (row * DIRECTIONS + directions[index]) * self.stride;
+            let part = &letter[index * self.stride..(index + 1) * self.stride];
+            self.now[from..from + self.stride].copy_from_slice(part);
+        }
+    }
+
+    fn trade(&mut self, mail: &[Mail], index: usize, turn: usize, barrier: &Barrier) {
+        if index + 1 < mail.len() {
+            let letter = self.border(self.rows, &UPWARD);
+            *mail[index].upward[turn].lock().unwrap() = letter;
+        }
+        if index > 0 {
+            let letter = self.border(1, &DOWNWARD);
+            *mail[index].downward[turn].lock().unwrap() = letter;
+        }
+        *mail[index].leaving[turn].lock().unwrap() = self.leaving;
+        barrier.wait();
+        if index > 0 {
+            let letter = mail[index - 1].upward[turn].lock().unwrap();
+            self.receive(0, &UPWARD, &letter);
+        }
+        if index + 1 < mail.len() {
+            let letter = mail[index + 1].downward[turn].lock().unwrap();
+            self.receive(self.rows + 1, &DOWNWARD, &letter);
+        }
+    }
+
+    fn exchange(&mut self, inflow: f64) {
+        for link in self.links.iter() {
+            let kept = link.first_part * self.now[link.first] + link.second_part * self.now[link.second];
+            self.now[link.slot] = kept + link.source * inflow;
+        }
+        self.leaving = 0.0;
+        let echo = 1.7320508075688772 * self.surplus;
+        for index in 0..self.outlets.len() {
+            let direction = self.outlets[index].direction;
+            let (_, u, v) = self.moments(self.outlets[index].cell);
+            let along = (CX[direction] as f64) * u + (CY[direction] as f64) * v;
+            if direction == 3 {
+                self.leaving += u;
+            }
+            let speed = 2.0 * WEIGHT[direction] * (echo + 4.5 * along * along - 1.5 * (u * u + v * v));
+            let value = speed - self.now[self.outlets[index].first];
+            let slot = self.outlets[index].slot;
+            self.now[slot] = value;
+        }
+        for force in self.forces.iter_mut() {
+            *force = (0.0, 0.0);
+        }
+        for it in self.body_links.iter() {
+            let hit = self.now[it.link.first];
+            let value = it.link.first_part * hit + it.link.second_part * self.now[it.link.second];
+            self.now[it.link.slot] = value;
+            let force = &mut self.forces[it.body];
+            force.0 += it.cx * (hit + value);
+            force.1 += it.cy * (hit + value);
+        }
+    }
+
+    fn step(&mut self, inflow: f64, rates: Rates) {
+        self.exchange(inflow);
+        relax(&self.now, &mut self.next, &self.spans, self.stride, rates);
+        std::mem::swap(&mut self.now, &mut self.next);
+    }
+}
+
+fn shared(mail: &[Mail], turn: usize) -> f64 {
+    let mut total = 0.0;
+    for it in mail {
+        total += *it.leaving[turn].lock().unwrap();
+    }
+    total
+}
+
+fn source<'a>(now: &'a [f64], span: &Span, stride: usize, direction: usize) -> &'a [f64] {
+    let row = ((span.row as i64) - CY[direction]) as usize;
+    let from = (row * DIRECTIONS + direction) * stride + span.from;
+    let from = ((from as i64) - CX[direction]) as usize;
+    &now[from..from + (span.to - span.from)]
+}
+
+fn relax(now: &[f64], next: &mut [f64], spans: &[Span], stride: usize, rates: Rates) {
+    let block = DIRECTIONS * stride;
+    for span in spans {
+        let start = span.row * block;
+        let rows = &mut next[start..start + block];
+        let (r0, rows) = rows.split_at_mut(stride);
+        let (r1, rows) = rows.split_at_mut(stride);
+        let (r2, rows) = rows.split_at_mut(stride);
+        let (r3, rows) = rows.split_at_mut(stride);
+        let (r4, rows) = rows.split_at_mut(stride);
+        let (r5, rows) = rows.split_at_mut(stride);
+        let (r6, rows) = rows.split_at_mut(stride);
+        let (r7, r8) = rows.split_at_mut(stride);
+        let (from, to) = (span.from, span.to);
+        relax_row(
+            [
+                source(now, span, stride, 0),
+                source(now, span, stride, 1),
+                source(now, span, stride, 2),
+                source(now, span, stride, 3),
+                source(now, span, stride, 4),
+                source(now, span, stride, 5),
+                source(now, span, stride, 6),
+                source(now, span, stride, 7),
+                source(now, span, stride, 8),
+            ],
+            &mut r0[from..to],
+            &mut r1[from..to],
+            &mut r2[from..to],
+            &mut r3[from..to],
+            &mut r4[from..to],
+            &mut r5[from..to],
+            &mut r6[from..to],
+            &mut r7[from..to],
+            &mut r8[from..to],
+            rates,
+        );
+    }
+}
+
+fn relax_row(
+    sources: [&[f64]; 9],
+    r0: &mut [f64],
+    r1: &mut [f64],
+    r2: &mut [f64],
+    r3: &mut [f64],
+    r4: &mut [f64],
+    r5: &mut [f64],
+    r6: &mut [f64],
+    r7: &mut [f64],
+    r8: &mut [f64],
+    rates: Rates,
+) {
+    let count = r0.len();
+    let [s0, s1, s2, s3, s4, s5, s6, s7, s8] = sources;
+    let (s0, s1, s2) = (&s0[..count], &s1[..count], &s2[..count]);
+    let (s3, s4, s5) = (&s3[..count], &s4[..count], &s5[..count]);
+    let (s6, s7, s8) = (&s6[..count], &s7[..count], &s8[..count]);
+    let (r1, r2) = (&mut r1[..count], &mut r2[..count]);
+    let (r3, r4) = (&mut r3[..count], &mut r4[..count]);
+    let (r5, r6) = (&mut r5[..count], &mut r6[..count]);
+    let (r7, r8) = (&mut r7[..count], &mut r8[..count]);
+    let (even, odd) = (0.5 * rates.even, 0.5 * rates.odd);
+    for x in 0..count {
+        let (f0, f1, f2, f3, f4) = (s0[x], s1[x], s2[x], s3[x], s4[x]);
+        let (f5, f6, f7, f8) = (s5[x], s6[x], s7[x], s8[x]);
+        let density = f0 + (f1 + f3) + (f2 + f4) + (f5 + f7) + (f6 + f8);
+        let u = (f1 - f3) + (f5 - f7) - (f6 - f8);
+        let v = (f2 - f4) + (f5 - f7) + (f6 - f8);
+        let rest = density - 1.5 * (u * u + v * v);
+
+        let trace = (f1 + f3) + (f2 + f4) + 2.0 * ((f5 + f7) + (f6 + f8));
+        let swell = rates.bulk * (trace - 0.6666666666666666 * density - (u * u + v * v));
+        let push = 0.08333333333333333 * swell;
+
+        r0[x] = f0 - rates.even * (f0 - 0.4444444444444444 * rest) - 0.6666666666666666 * swell;
+
+        let plus = even * (f1 + f3 - 0.2222222222222222 * (rest + 4.5 * u * u));
+        let minus = odd * (f1 - f3 - 0.6666666666666666 * u);
+        r1[x] = f1 - plus - minus + push;
+        r3[x] = f3 - plus + minus + push;
+
+        let plus = even * (f2 + f4 - 0.2222222222222222 * (rest + 4.5 * v * v));
+        let minus = odd * (f2 - f4 - 0.6666666666666666 * v);
+        r2[x] = f2 - plus - minus + push;
+        r4[x] = f4 - plus + minus + push;
+
+        let along = u + v;
+        let plus = even * (f5 + f7 - 0.05555555555555555 * (rest + 4.5 * along * along));
+        let minus = odd * (f5 - f7 - 0.16666666666666666 * along);
+        r5[x] = f5 - plus - minus + push;
+        r7[x] = f7 - plus + minus + push;
+
+        let along = v - u;
+        let plus = even * (f6 + f8 - 0.05555555555555555 * (rest + 4.5 * along * along));
+        let minus = odd * (f6 - f8 - 0.16666666666666666 * along);
+        r6[x] = f6 - plus - minus + push;
+        r8[x] = f8 - plus + minus + push;
+    }
+}

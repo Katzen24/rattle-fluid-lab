@@ -1,0 +1,66 @@
+pub struct Json {
+    text: String,
+    fresh: bool,
+}
+
+pub fn quoted(text: &str) -> String {
+    let mut out = String::from("\"");
+    for letter in text.chars() {
+        match letter {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            it if (it as u32) < 32 => out.push(' '),
+            it => out.push(it),
+        }
+    }
+    out.push('"');
+    out
+}
+
+pub fn number(value: f64) -> String {
+    if !value.is_finite() {
+        "null".to_string()
+    } else if value == 0.0 {
+        "0".to_string()
+    } else {
+        format!("{:.6e}", value)
+    }
+}
+
+impl Json {
+    pub fn new() -> Json {
+        Json { text: String::from("{"), fresh: true }
+    }
+
+    pub fn raw(&mut self, key: &str, value: &str) {
+        if !self.fresh {
+            self.text.push(',');
+        }
+        self.fresh = false;
+        self.text.push_str(&quoted(key));
+        self.text.push(':');
+        self.text.push_str(value);
+    }
+
+    pub fn number(&mut self, key: &str, value: f64) {
+        self.raw(key, &number(value));
+    }
+
+    pub fn count(&mut self, key: &str, value: u64) {
+        self.raw(key, &format!("{}", value));
+    }
+
+    pub fn text(&mut self, key: &str, value: &str) {
+        self.raw(key, &quoted(value));
+    }
+
+    pub fn finish(mut self) -> String {
+        self.text.push('}');
+        self.text
+    }
+}
+
+pub fn list(items: &[String]) -> String {
+    format!("[{}]", items.join(","))
+}

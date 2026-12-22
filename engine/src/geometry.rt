@@ -1,0 +1,255 @@
+use std::f64::consts::PI;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Point {
+    pub x: f64,
+    pub y: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Outline {
+    pub points: Vec<Point>,
+}
+
+pub struct Bounds {
+    pub low: Point,
+    pub high: Point,
+}
+
+pub struct Section {
+    pub area: f64,
+    pub centre: Point,
+    pub inertia_x: f64,
+    pub inertia_y: f64,
+    pub inertia_xy: f64,
+}
+
+pub fn point(x: f64, y: f64) -> Point {
+    Point { x, y }
+}
+
+pub fn distance(a: Point, b: Point) -> f64 {
+    ((b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y)).sqrt()
+}
+
+pub fn ellipse(width: f64, height: f64) -> Outline {
+    let count = 720;
+    let mut points = Vec::with_capacity(count);
+    for index in 0..count {
+        let turn = 2.0 * PI * (index as f64) / (count as f64);
+        points.push(point(0.5 * width * turn.cos(), 0.5 * height * turn.sin()));
+    }
+    Outline { points }
+}
+
+pub fn rectangle(width: f64, height: f64) -> Outline {
+    let (x, y) = (0.5 * width, 0.5 * height);
+    Outline { points: vec![point(-x, -y), point(x, -y), point(x, y), point(-x, y)] }
+}
+
+pub fn triangle(width: f64, height: f64) -> Outline {
+    let (x, y) = (0.5 * width, 0.5 * height);
+    Outline { points: vec![point(-x, 0.0), point(x, -y), point(x, y)] }
+}
+
+pub fn regular(sides: usize, diameter: f64) -> Outline {
+    let mut points = Vec::with_capacity(sides);
+    for index in 0..sides {
+        let turn = 2.0 * PI * (index as f64) / (sides as f64) + PI;
+        points.push(point(0.5 * diameter * turn.cos(), 0.5 * diameter * turn.sin()));
+    }
+    Outline { points }
+}
+
+pub fn teardrop(length: f64, height: f64) -> Outline {
+    let count = 360;
+    let mut points = Vec::with_capacity(count);
+    let widest = 0.769800358919501;
+    for index in 0..count {
+        let turn = 2.0 * PI * (index as f64) / (count as f64);
+        let half = turn.sin() * (0.5 * turn).cos().abs() / widest;
+        points.push(point(-0.5 * length * turn.cos(), -0.5 * height * half));
+    }
+    Outline { points }
+}
+
+pub fn airfoil(code: u32, chord: f64) -> Outline {
+    let camber = ((code / 1000) as f64) / 100.0;
+    let place = ((code / 100 % 10) as f64) / 10.0;
+    let thickness = ((code % 100) as f64) / 100.0;
+    let count = 200;
+    let mut upper = Vec::with_capacity(count + 1);
+    let mut lower = Vec::with_capacity(count + 1);
+    for index in 0..count + 1 {
+        let x = 0.5 * (1.0 - (PI * (index as f64) / (count as f64)).cos());
+        let half = 5.0
+            * thickness
+            * (0.2969 * x.sqrt() - 0.126 * x - 0.3516 * x * x + 0.2843 * x * x * x - 0.1036 * x * x * x * x);
+        let (line, slope) = if camber == 0.0 || place == 0.0 {
+            (0.0, 0.0)
+        } else if x < place {
+            (
+                camber / (place * place) * (2.0 * place * x - x * x),
+                2.0 * camber / (place * place) * (place - x),
+            )
+        } else {
+            let rest = (1.0 - place) * (1.0 - place);
+            (
+                camber / rest * (1.0 - 2.0 * place + 2.0 * place * x - x * x),
+                2.0 * camber / rest * (place - x),
+            )
+        };
+        let tilt = slope.atan();
+        upper.push(point((x - half * tilt.sin() - 0.5) * chord, (line + half * tilt.cos()) * chord));
+        lower.push(point((x + half * tilt.sin() - 0.5) * chord, (line - half * tilt.cos()) * chord));
+    }
+    let mut points = Vec::with_capacity(2 * count);
+    for index in 0..count + 1 {
+        points.push(lower[index]);
+    }
+    for index in 1..count {
+        points.push(upper[count - index]);
+    }
+    Outline { points }
+}
+
+impl Outline {
+    pub fn placed(&self, degrees: f64, at: Point) -> Outline {
+        let turn = degrees * PI / 180.0;
+        let (sine, cosine) = (turn.sin(), turn.cos());
+        let mut points = Vec::with_capacity(self.points.len());
+        for it in self.points.iter() {
+            points.push(point(at.x + it.x * cosine + it.y * sine, at.y - it.x * sine + it.y * cosine));
+        }
+        Outline { points }
+    }
+
+    pub fn roughened(&self, height: f64, wavelength: f64) -> Outline {
+        let count = self.points.len();
+        let mut perimeter = 0.0;
+        for index in 0..count {
+            perimeter += distance(self.points[index], self.points[(index + 1) % count]);
+        }
+        let waves = (perimeter / wavelength).round().max(3.0);
+        let pieces = (waves * 8.0) as usize;
+        let mut points = Vec::with_capacity(pieces + count);
+        let mut travelled = 0.0;
+        let turned = self.signed_area() < 0.0;
+        for index in 0..count {
+            let a = self.points[index];
+            let b = self.points[(index + 1) % count];
+            let length = distance(a, b);
+            if length > 0.0 {
+                let normal = if turned {
+                    point(-(b.y - a.y) / length, (b.x - a.x) / length)
+                } else {
+                    point((b.y - a.y) / length, -(b.x - a.x) / length)
+                };
+                let cuts = ((length / perimeter * (pieces as f64)).ceil() as usize).max(1);
+                for cut in 0..cuts {
+                    let part = (cut as f64) / (cuts as f64);
+                    let phase = 2.0 * PI * waves * (travelled + part * length) / perimeter;
+                    let shift = 0.5 * height * phase.sin();
+                    points.push(point(
+                        a.x + part * (b.x - a.x) + shift * normal.x,
+                        a.y + part * (b.y - a.y) + shift * normal.y,
+                    ));
+                }
+                travelled += length;
+            }
+        }
+        Outline { points }
+    }
+
+    fn signed_area(&self) -> f64 {
+        let count = self.points.len();
+        let mut twice = 0.0;
+        for index in 0..count {
+            let a = self.points[index];
+            let b = self.points[(index + 1) % count];
+            twice += a.x * b.y - b.x * a.y;
+        }
+        0.5 * twice
+    }
+
+    pub fn bounds(&self) -> Bounds {
+        let mut low = self.points[0];
+        let mut high = self.points[0];
+        for it in self.points.iter() {
+            low = point(low.x.min(it.x), low.y.min(it.y));
+            high = point(high.x.max(it.x), high.y.max(it.y));
+        }
+        Bounds { low, high }
+    }
+
+    pub fn crossings(&self, y: f64) -> Vec<f64> {
+        let mut found = Vec::new();
+        let count = self.points.len();
+        for index in 0..count {
+            let a = self.points[index];
+            let b = self.points[(index + 1) % count];
+            if (a.y > y) != (b.y > y) {
+                found.push(a.x + (y - a.y) / (b.y - a.y) * (b.x - a.x));
+            }
+        }
+        for end in 1..found.len() {
+            let mut place = end;
+            while place > 0 && found[place - 1] > found[place] {
+                found.swap(place - 1, place);
+                place -= 1;
+            }
+        }
+        found
+    }
+
+    pub fn first_cut(&self, from: Point, to: Point) -> Option<f64> {
+        let step = point(to.x - from.x, to.y - from.y);
+        let mut nearest = 2.0;
+        let count = self.points.len();
+        for index in 0..count {
+            let a = self.points[index];
+            let b = self.points[(index + 1) % count];
+            let edge = point(b.x - a.x, b.y - a.y);
+            let cross = step.x * edge.y - step.y * edge.x;
+            if cross.abs() > 1e-300 {
+                let gap = point(a.x - from.x, a.y - from.y);
+                let along = (gap.x * edge.y - gap.y * edge.x) / cross;
+                let across = (gap.x * step.y - gap.y * step.x) / cross;
+                if along >= 0.0 && along <= 1.0 && across >= -1e-9 && across <= 1.0 + 1e-9 && along < nearest {
+                    nearest = along;
+                }
+            }
+        }
+        if nearest <= 1.0 { Some(nearest) } else { None }
+    }
+
+    pub fn section(&self) -> Section {
+        let origin = self.points[0];
+        let (mut twice, mut mx, mut my) = (0.0, 0.0, 0.0);
+        let (mut ixx, mut iyy, mut ixy) = (0.0, 0.0, 0.0);
+        let count = self.points.len();
+        for index in 0..count {
+            let a = point(self.points[index].x - origin.x, self.points[index].y - origin.y);
+            let next = self.points[(index + 1) % count];
+            let b = point(next.x - origin.x, next.y - origin.y);
+            let cross = a.x * b.y - b.x * a.y;
+            twice += cross;
+            mx += cross * (a.x + b.x);
+            my += cross * (a.y + b.y);
+            ixx += cross * (a.y * a.y + a.y * b.y + b.y * b.y);
+            iyy += cross * (a.x * a.x + a.x * b.x + b.x * b.x);
+            ixy += cross * (a.x * b.y + 2.0 * a.x * a.y + 2.0 * b.x * b.y + b.x * a.y);
+        }
+        let sign = if twice < 0.0 { -1.0 } else { 1.0 };
+        let area = 0.5 * twice * sign;
+        let safe = if area > 0.0 { area } else { 1.0 };
+        let (cx, cy) = (mx * sign / (6.0 * safe), my * sign / (6.0 * safe));
+        Section {
+            area,
+            centre: point(origin.x + cx, origin.y + cy),
+            inertia_x: ixx * sign / 12.0 - area * cy * cy,
+            inertia_y: iyy * sign / 12.0 - area * cx * cx,
+            inertia_xy: ixy * sign / 24.0 - area * cx * cy,
+        }
+    }
+}

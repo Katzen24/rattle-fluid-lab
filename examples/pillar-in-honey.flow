@@ -1,0 +1,5 @@
+fluid honey
+flow speed=0.5
+shape rectangle length=4cm height=4cm angle=45
+material wood span=0.3
+grid cells=32
